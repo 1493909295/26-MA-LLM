@@ -1,0 +1,768 @@
+"""基于 PettingZoo AECEnv 的纯事件驱动多边缘 LLM 请求调度仿真环境。"""
+import copy
+import functools
+import heapq
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+
+from gymnasium import spaces
+import networkx as nx
+import numpy as np
+from pettingzoo import AECEnv
+
+import config as conf
+from environment.edge_node import EdgeNode
+from environment.env_generate import (
+    EnvGenerator,
+    UseOldEnv,
+    build_or_load_environment,
+    generate_requests,
+)
+from environment.instance import LLMInstance
+from environment.request import Request
+
+
+# 离散事件类型常量（及同时间戳优先顺序：先释放完成，再处理抵达，最后新到达）
+EVENT_REQUEST_ARRIVAL = "REQUEST_ARRIVAL"
+EVENT_TRANSFER_ARRIVAL = "TRANSFER_ARRIVAL"
+EVENT_INSTANCE_COMPLETION = "INSTANCE_COMPLETION"
+EVENT_PRIORITY = {
+    EVENT_INSTANCE_COMPLETION: 0,
+    EVENT_TRANSFER_ARRIVAL: 1,
+    EVENT_REQUEST_ARRIVAL: 2,
+}
+
+
+# 回调类型别名（便于后续接入阶段二排序、阶段三混合动作 SAC 及反事实校验）
+QueueRankerFn = Callable[[EdgeNode, float], List[Request]]
+InstanceSelectorFn = Callable[[EdgeNode, Request, float], Tuple[str, float]]
+AdmissionValidatorFn = Callable[[LLMInstance, Request, float, float], Tuple[bool, str]]
+InstanceFeedbackFn = Callable[[Dict[str, Any]], None]
+
+
+class EdgeLLMEnv(AECEnv):
+    """
+    多边缘异构 LLM 推理请求调度仿真环境（继承自 pettingzoo.AECEnv）。
+
+    核心特性：
+    - 纯事件驱动推进（heapq 最小堆，内部时间单位为秒）；
+    - 节点间全联通且通信时延随机可复现，支持单跳 / 有限多跳 / 无限跳路由配置；
+    - 每节点维护独立等待队列，节点内多张 GPU 采用单卡单实例部署并各自维护运行队列；
+    - 等待队列调度循环执行直到队列为空或本轮剩余候选请求均无法接纳，校验失败时立即返回
+      失败奖励、将请求退回等待队列并顺延尝试排序中的下一条请求。
+    """
+
+    metadata = {
+        "name": "edge_llm_scheduling_v0",
+        "render_modes": [],
+        "is_parallelizable": False,
+    }
+
+    REQ_FEAT_DIM = 5
+    NODE_FEAT_DIM = 8
+    INST_FEAT_DIM = 7
+    TIME_EPS = 1e-9
+
+    def __init__(
+        self,
+        env_source: Optional[Union[EnvGenerator, UseOldEnv]] = None,
+        old_env_path: Optional[str] = None,
+        seed: Optional[int] = None,
+        config=None,
+        save_snapshot: Optional[bool] = None,
+        queue_ranker: Optional[QueueRankerFn] = None,
+        instance_selector: Optional[InstanceSelectorFn] = None,
+        admission_validator: Optional[AdmissionValidatorFn] = None,
+        on_instance_feedback: Optional[InstanceFeedbackFn] = None,
+    ):
+        super().__init__()
+        self.config = conf if config is None else config
+        self.seed_value = self.config.SEED if seed is None else seed
+        self.rng = np.random.default_rng(self.seed_value)
+
+        # 1. 初始化或恢复基础物理环境（优先使用传入 env_source，否则按 old_env_path 加载旧环境或随机生成新环境）
+        if env_source is not None:
+            self.env_source = env_source
+        else:
+            self.env_source = build_or_load_environment(
+                old_env_path=old_env_path,
+                config=self.config,
+                seed=self.seed_value,
+                save_snapshot=save_snapshot,
+            )
+
+        if not self.env_source.global_node_list:
+            raise ValueError("物理环境缺少边缘节点（global_node_list 为空）。")
+        if self.env_source.node_graph is None:
+            raise ValueError("物理环境缺少全联通拓扑图（node_graph 为 None）。")
+
+        self.base_nodes: List[EdgeNode] = copy.deepcopy(self.env_source.global_node_list)
+        self.base_graph: nx.Graph = copy.deepcopy(self.env_source.node_graph)
+
+        # 2. 定义 PettingZoo 智能体与动作/观测空间
+        self.edge_node_ids: List[str] = [node.node_id for node in self.base_nodes]
+        self.num_edge_nodes: int = len(self.edge_node_ids)
+        self.max_inst_per_node: int = max(len(node.instance_list) for node in self.base_nodes)
+
+        self.possible_agents: List[str] = self.edge_node_ids[:]
+        self.agents: List[str] = []
+        self.agent_name_mapping: Dict[str, int] = {
+            agent: idx for idx, agent in enumerate(self.possible_agents)
+        }
+
+        # 阶段一路由动作：选择任意一个边缘节点（选自身表示留本地，选其他节点表示转发）
+        self.action_dim: int = self.num_edge_nodes
+        self.action_to_node_id: Dict[int, str] = {
+            idx: node_id for idx, node_id in enumerate(self.edge_node_ids)
+        }
+        self.node_id_to_action: Dict[str, int] = {
+            node_id: idx for idx, node_id in enumerate(self.edge_node_ids)
+        }
+        self.action_spaces: Dict[str, spaces.Space] = {
+            agent: spaces.Discrete(self.action_dim) for agent in self.possible_agents
+        }
+
+        # 观测维度：当前请求特征 + 本节点特征 + 本节点各实例特征 + 到全部节点的链路时延
+        self.local_obs_dim: int = (
+            self.REQ_FEAT_DIM
+            + self.NODE_FEAT_DIM
+            + self.max_inst_per_node * self.INST_FEAT_DIM
+            + self.num_edge_nodes
+        )
+        self.global_state_dim: int = (
+            self.REQ_FEAT_DIM
+            + self.num_edge_nodes * self.NODE_FEAT_DIM
+            + self.num_edge_nodes * self.max_inst_per_node * self.INST_FEAT_DIM
+        )
+        self.observation_spaces: Dict[str, spaces.Space] = {
+            agent: spaces.Dict(
+                {
+                    "observation": spaces.Box(
+                        low=-np.inf, high=np.inf, shape=(self.local_obs_dim,), dtype=np.float32
+                    ),
+                    "action_mask": spaces.MultiBinary(self.action_dim),
+                }
+            )
+            for agent in self.possible_agents
+        }
+        self.state_space = spaces.Box(
+            low=-np.inf, high=np.inf, shape=(self.global_state_dim,), dtype=np.float32
+        )
+
+        # 3. 节点内阶段二/阶段三可插拔回调
+        self.queue_ranker: QueueRankerFn = (
+            self._default_queue_ranker if queue_ranker is None else queue_ranker
+        )
+        self.instance_selector: InstanceSelectorFn = (
+            self._default_instance_selector if instance_selector is None else instance_selector
+        )
+        self.admission_validator: Optional[AdmissionValidatorFn] = admission_validator
+        self.on_instance_feedback: Optional[InstanceFeedbackFn] = on_instance_feedback
+
+        # 4. 运行期状态容器（在 reset 中初始化）
+        self.nodes: List[EdgeNode] = []
+        self.node_map: Dict[str, EdgeNode] = {}
+        self.graph: Optional[nx.Graph] = None
+        self.requests: List[Request] = []
+        self.request_map: Dict[str, Request] = {}
+
+        self.event_queue: List[Tuple[float, int, int, str, Dict[str, Any]]] = []
+        self._event_seq: int = 0
+        self.current_time: float = 0.0
+        self.episode_idx: int = 0
+
+        self.agent_selection: Optional[str] = None
+        self.current_request: Optional[Request] = None
+        self.rewards: Dict[str, float] = {a: 0.0 for a in self.possible_agents}
+        self._cumulative_rewards: Dict[str, float] = {a: 0.0 for a in self.possible_agents}
+        self.terminations: Dict[str, bool] = {a: False for a in self.possible_agents}
+        self.truncations: Dict[str, bool] = {a: False for a in self.possible_agents}
+        self.infos: Dict[str, Dict[str, Any]] = {a: {} for a in self.possible_agents}
+
+        self.routing_matrix: Dict[str, Dict[str, int]] = {}
+        self.recent_instance_feedbacks: List[Dict[str, Any]] = []
+        self.total_admission_failures: int = 0
+        self.has_reset: bool = False
+
+    # ------------------------ PettingZoo 标准空间接口 ------------------------
+    @functools.lru_cache(maxsize=None)
+    def observation_space(self, agent: str) -> spaces.Space:
+        return self.observation_spaces[agent]
+
+    @functools.lru_cache(maxsize=None)
+    def action_space(self, agent: str) -> spaces.Space:
+        return self.action_spaces[agent]
+
+    def set_node_schedulers(
+        self,
+        queue_ranker: Optional[QueueRankerFn] = None,
+        instance_selector: Optional[InstanceSelectorFn] = None,
+        admission_validator: Optional[AdmissionValidatorFn] = None,
+        on_instance_feedback: Optional[InstanceFeedbackFn] = None,
+    ) -> None:
+        """动态替换阶段二排序器、阶段三实例选择器、接纳校验器与失败反馈回调。"""
+        if queue_ranker is not None:
+            self.queue_ranker = queue_ranker
+        if instance_selector is not None:
+            self.instance_selector = instance_selector
+        if admission_validator is not None:
+            self.admission_validator = admission_validator
+        if on_instance_feedback is not None:
+            self.on_instance_feedback = on_instance_feedback
+
+    # ------------------------ 默认阶段二 / 阶段三占位策略 ------------------------
+    @staticmethod
+    def _default_queue_ranker(node: EdgeNode, current_time: float) -> List[Request]:
+        """默认等待队列排序：FCFS（后续可替换为净紧迫度排序）。"""
+        _ = current_time
+        return node.waiting_queue.to_list()
+
+    def _default_instance_selector(
+        self, node: EdgeNode, req: Request, current_time: float
+    ) -> Tuple[str, float]:
+        """默认实例选择：优先选择可容纳且剩余 KV Cache 最充裕的实例，分配默认算力份额。"""
+        _ = current_time
+        best_inst = node.instance_list[0]
+        best_score = (-1, -1.0)
+        for inst in node.instance_list:
+            can_fit, _ = inst.can_fit_resources(req)
+            score = (1 if can_fit else 0, inst.get_available_kv_bytes())
+            if score > best_score:
+                best_score = score
+                best_inst = inst
+        return best_inst.instance_id, float(self.config.DEFAULT_COMPUTE_SHARE)
+
+    # ------------------------ 拓扑通信与跳数规则 ------------------------
+    def get_edge_latency(self, src_node_id: str, dst_node_id: str) -> float:
+        """查询两边缘节点间的单跳通信时延（秒）；同节点返回 0.0。"""
+        if src_node_id == dst_node_id:
+            return 0.0
+        if self.graph is None or not self.graph.has_edge(src_node_id, dst_node_id):
+            raise KeyError(f"拓扑图中不存在边: {src_node_id} <-> {dst_node_id}")
+        return float(self.graph[src_node_id][dst_node_id]["weight"])
+
+    def can_forward_request(self, req: Request) -> bool:
+        """根据配置 MAX_ROUTING_HOPS 判断请求是否仍允许跨节点转发。"""
+        max_hops = getattr(self.config, "MAX_ROUTING_HOPS", 1)
+        if max_hops is None or int(max_hops) < 0:
+            return True  # 无限跳模式
+        return req.routing_hop_count < int(max_hops)
+
+    def get_action_mask(self, node_id: str, req: Optional[Request]) -> np.ndarray:
+        """构造当前智能体的合法路由动作掩码：达到跳数上限时仅允许留本地。"""
+        mask = np.zeros(self.action_dim, dtype=np.int8)
+        self_idx = self.node_id_to_action[node_id]
+        if req is None or not self.can_forward_request(req):
+            mask[self_idx] = 1
+        else:
+            mask[:] = 1
+        return mask
+
+    # ------------------------ 离散事件堆管理 ------------------------
+    def _push_event(self, event_time: float, event_type: str, payload: Dict[str, Any]) -> None:
+        self._event_seq += 1
+        priority = EVENT_PRIORITY.get(event_type, 9)
+        heapq.heappush(
+            self.event_queue, (float(event_time), priority, self._event_seq, event_type, payload)
+        )
+
+    def _schedule_instance_completion(self, inst: LLMInstance) -> None:
+        """预测实例下一次最早完成时刻，并向事件堆投递带版本戳的完成事件。"""
+        next_done = inst.predict_next_completion_time(self.current_time)
+        if next_done is None:
+            return
+        self._push_event(
+            event_time=max(next_done, self.current_time),
+            event_type=EVENT_INSTANCE_COMPLETION,
+            payload={
+                "node_id": inst.node_id,
+                "instance_id": inst.instance_id,
+                "version": inst.schedule_version,
+            },
+        )
+
+    def _sync_all_nodes_to_current_time(self, trigger_dispatch: bool = True) -> List[str]:
+        """将所有节点的实例状态同步到 current_time，并在释放资源后按需触发等待队列调度。"""
+        affected_nodes: List[str] = []
+        for node in self.nodes:
+            completed = node.sync_all_instances(self.current_time)
+            if completed:
+                affected_nodes.append(node.node_id)
+                for inst in node.instance_list:
+                    self._schedule_instance_completion(inst)
+        if trigger_dispatch:
+            for node_id in affected_nodes:
+                self.dispatch_node_waiting_queue(node_id)
+        return affected_nodes
+
+    # ------------------------ 阶段二 + 阶段三调度闭环 ------------------------
+    def try_admit_request(
+        self, node: EdgeNode, req: Request, instance_id: str, alpha: float
+    ) -> Tuple[bool, float, Dict[str, Any]]:
+        """
+        对阶段三给出的 (instance_id, alpha) 执行校验与接纳：
+        - 校验通过：移出等待队列、接纳进实例运行队列并刷新完成事件；
+        - 校验失败：记录失败次数、生成即时失败奖励、请求保留在等待队列中。
+        """
+        inst = node.get_instance(instance_id)
+        completed = inst.sync_to(self.current_time)
+        if completed:
+            for done_req in completed:
+                node.completed_count += 1
+                if done_req.is_slo_met():
+                    node.slo_met_count += 1
+            self._schedule_instance_completion(inst)
+
+        # 1. 基础硬件资源校验（槽位与峰值 KV Cache）
+        can_fit, reason = inst.can_fit_resources(req)
+        # 2. 可选扩展校验钩子（预留给下一步阶段三在途影响反事实校验）
+        if can_fit and self.admission_validator is not None:
+            can_fit, reason = self.admission_validator(inst, req, alpha, self.current_time)
+
+        if not can_fit:
+            node.record_admission_failure(req)
+            self.total_admission_failures += 1
+            fail_reward = float(self.config.INSTANCE_ADMISSION_FAIL_REWARD)
+            feedback = {
+                "time": self.current_time,
+                "node_id": node.node_id,
+                "request_id": req.request_id,
+                "instance_id": instance_id,
+                "alpha": float(alpha),
+                "success": False,
+                "reason": reason,
+                "reward": fail_reward,
+            }
+            self.recent_instance_feedbacks.append(feedback)
+            if self.on_instance_feedback is not None:
+                self.on_instance_feedback(feedback)
+            return False, fail_reward, feedback
+
+        # 校验通过：移出等待队列并正式接纳
+        node.remove_waiting_request(req.request_id)
+        admitted, admit_reason, _ = inst.admit_request(req, alpha, self.current_time)
+        if not admitted:
+            # 理论兜底：若接纳异常则放回等待队列
+            node.waiting_queue.push(req)
+            node.record_admission_failure(req)
+            self.total_admission_failures += 1
+            fail_reward = float(self.config.INSTANCE_ADMISSION_FAIL_REWARD)
+            feedback = {
+                "time": self.current_time,
+                "node_id": node.node_id,
+                "request_id": req.request_id,
+                "instance_id": instance_id,
+                "alpha": float(alpha),
+                "success": False,
+                "reason": admit_reason,
+                "reward": fail_reward,
+            }
+            self.recent_instance_feedbacks.append(feedback)
+            if self.on_instance_feedback is not None:
+                self.on_instance_feedback(feedback)
+            return False, fail_reward, feedback
+
+        self._schedule_instance_completion(inst)
+        feedback = {
+            "time": self.current_time,
+            "node_id": node.node_id,
+            "request_id": req.request_id,
+            "instance_id": instance_id,
+            "alpha": float(alpha),
+            "success": True,
+            "reason": "ok",
+            "reward": 0.0,
+        }
+        self.recent_instance_feedbacks.append(feedback)
+        if self.on_instance_feedback is not None:
+            self.on_instance_feedback(feedback)
+        return True, 0.0, feedback
+
+    def dispatch_node_waiting_queue(self, node_id: str) -> int:
+        """
+        持续调度指定节点的等待队列，直到队列为空或本轮剩余候选请求全部无法接纳：
+        - 按阶段二排序逐条送交阶段三决策；
+        - 若某条请求校验失败，立即返回失败奖励，将其退回等待队列，并顺延尝试下一条候选请求。
+        """
+        node = self.node_map[node_id]
+        node.sync_all_instances(self.current_time)
+        node.purge_expired_waiting(self.current_time)
+
+        admitted_count = 0
+        failed_in_round: Set[str] = set()
+
+        while not node.waiting_queue.is_empty():
+            ranked_candidates = self.queue_ranker(node, self.current_time)
+            next_req = next(
+                (r for r in ranked_candidates if r.request_id not in failed_in_round),
+                None,
+            )
+            if next_req is None:
+                break
+
+            inst_id, alpha = self.instance_selector(node, next_req, self.current_time)
+            success, _, _ = self.try_admit_request(node, next_req, inst_id, alpha)
+            if success:
+                admitted_count += 1
+            else:
+                failed_in_round.add(next_req.request_id)
+
+        return admitted_count
+
+    # ------------------------ PettingZoo AECEnv 核心循环 ------------------------
+    def reset(
+        self,
+        seed: Optional[int] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """重置物理副本、清空事件堆并生成新回合请求流，推进到首个路由决策事件。"""
+        if options and "episode_idx" in options:
+            self.episode_idx = int(options["episode_idx"])
+        elif self.has_reset:
+            self.episode_idx += 1
+
+        if seed is not None:
+            episode_seed = int(seed)
+        elif getattr(self.config, "VARY_EPISODE_SEED", True):
+            episode_seed = int(self.seed_value) + self.episode_idx
+        else:
+            episode_seed = int(self.seed_value)
+        self.rng = np.random.default_rng(episode_seed)
+
+        # 深拷贝干净物理节点与拓扑图
+        self.nodes = copy.deepcopy(self.base_nodes)
+        for node in self.nodes:
+            node.reset()
+        self.node_map = {node.node_id: node for node in self.nodes}
+        self.graph = copy.deepcopy(self.base_graph)
+
+        # 重置事件与 PettingZoo 状态字典
+        self.event_queue = []
+        self._event_seq = 0
+        self.current_time = 0.0
+        self.current_request = None
+        self.recent_instance_feedbacks = []
+        self.total_admission_failures = 0
+        self.routing_matrix = {
+            src: {dst: 0 for dst in self.edge_node_ids} for src in self.edge_node_ids
+        }
+
+        self.agents = self.possible_agents[:]
+        self.rewards = {a: 0.0 for a in self.agents}
+        self._cumulative_rewards = {a: 0.0 for a in self.agents}
+        self.terminations = {a: False for a in self.agents}
+        self.truncations = {a: False for a in self.agents}
+        self.infos = {
+            a: {"agent_index": self.agent_name_mapping[a], "node_id": a} for a in self.agents
+        }
+
+        # 生成本回合请求流并压入外部到达事件
+        self.requests = generate_requests(
+            num_requests=self.config.NUM_REQUESTS,
+            lambda_rate=self.config.LAMBDA_RATE,
+            trace_path=self.config.TRACE_D_PATH,
+            node_ids=self.edge_node_ids,
+            arrival_mode=self.config.NODE_ARRIVAL_MODE,
+            arrival_role_by_id=self.config.NODE_ARRIVAL_ROLE_BY_ID,
+            arrival_role_weights=self.config.NODE_ARRIVAL_ROLE_WEIGHTS,
+            rng=self.rng,
+            episode_prefix=f"ep{self.episode_idx}",
+        )
+        self.request_map = {req.request_id: req for req in self.requests}
+        for req in self.requests:
+            self._push_event(
+                event_time=req.arrive_time,
+                event_type=EVENT_REQUEST_ARRIVAL,
+                payload={"request_id": req.request_id, "node_id": req.origin_node_id},
+            )
+
+        self.has_reset = True
+        self._advance_until_next_decision()
+
+    def _advance_until_next_decision(self) -> None:
+        """纯事件驱动推进：自动处理完成与单跳抵达事件，直到遇到下一个需要路由决策的请求。"""
+        while self.event_queue:
+            event_time, _, _, event_type, payload = heapq.heappop(self.event_queue)
+            self.current_time = max(self.current_time, float(event_time))
+
+            if event_type == EVENT_INSTANCE_COMPLETION:
+                node_id = payload["node_id"]
+                inst_id = payload["instance_id"]
+                version = payload["version"]
+                inst = self.node_map[node_id].get_instance(inst_id)
+                if version != inst.schedule_version:
+                    continue  # 过期预测事件，直接忽略
+
+                completed = inst.sync_to(self.current_time)
+                node = self.node_map[node_id]
+                for done_req in completed:
+                    node.completed_count += 1
+                    if done_req.is_slo_met():
+                        node.slo_met_count += 1
+                self._schedule_instance_completion(inst)
+                self.dispatch_node_waiting_queue(node_id)
+                continue
+
+            if event_type == EVENT_TRANSFER_ARRIVAL:
+                req = self.request_map[payload["request_id"]]
+                node_id = payload["node_id"]
+                node = self.node_map[node_id]
+                if req.is_expired_cutoff(self.current_time):
+                    req.mark_dropped(self.current_time, reason="transit_cutoff_expired")
+                    node.dropped_queue.push(req)
+                    node.dropped_cutoff_count += 1
+                    continue
+
+                if not self.can_forward_request(req):
+                    # 达到跳数上限（含单跳模式）：直接入等待队列并触发阶段二+三调度
+                    node.enqueue_waiting(req, self.current_time)
+                    self.dispatch_node_waiting_queue(node_id)
+                    continue
+
+                # 允许多跳/无限跳：交由目标边缘节点智能体再次做路由决策
+                self._sync_all_nodes_to_current_time()
+                self.current_request = req
+                self.agent_selection = node_id
+                self._refresh_infos()
+                return
+
+            if event_type == EVENT_REQUEST_ARRIVAL:
+                req = self.request_map[payload["request_id"]]
+                node_id = payload["node_id"]
+                self._sync_all_nodes_to_current_time()
+                self.current_request = req
+                self.agent_selection = node_id
+                self._refresh_infos()
+                return
+
+        # 事件队列已耗尽：收尾清理所有节点等待队列并结束回合
+        self._finalize_episode()
+
+    def _finalize_episode(self) -> None:
+        """回合收尾：推进残余状态，标记无法再被接纳的残留等待请求并置全体终止。"""
+        self._sync_all_nodes_to_current_time(trigger_dispatch=False)
+        for node in self.nodes:
+            node.purge_expired_waiting(self.current_time)
+            for req in node.waiting_queue.to_list():
+                node.waiting_queue.remove_by_id(req.request_id)
+                req.mark_dropped(self.current_time, reason="unschedulable_at_episode_end")
+                node.dropped_queue.push(req)
+                node.dropped_cutoff_count += 1
+
+        self.current_request = None
+        for agent in self.agents:
+            self.terminations[agent] = True
+        if self.agents:
+            self.agent_selection = self.agents[0]
+        self._refresh_infos()
+
+    def step(self, action: Optional[int]) -> None:
+        """PettingZoo AECEnv 标准 step：执行当前智能体的跨边缘路由动作并推进至下一决策点。"""
+        if not self.has_reset:
+            raise RuntimeError("调用 step() 前必须先调用 reset()。")
+        if self.agent_selection is None:
+            return
+
+        agent = self.agent_selection
+        if self.terminations[agent] or self.truncations[agent]:
+            self._was_dead_step(action)
+            if self.agents:
+                self.agent_selection = self.agents[0]
+            else:
+                self.agent_selection = None
+            return
+
+        self._cumulative_rewards[agent] = 0.0
+        self.rewards = {a: 0.0 for a in self.agents}
+
+        if self.current_request is None:
+            self._advance_until_next_decision()
+            return
+
+        action_idx = int(action)
+        mask = self.get_action_mask(agent, self.current_request)
+        if action_idx < 0 or action_idx >= self.action_dim or mask[action_idx] == 0:
+            raise ValueError(
+                f"智能体 {agent} 执行了非法路由动作 {action_idx}，合法掩码={mask.tolist()}"
+            )
+
+        target_node_id = self.action_to_node_id[action_idx]
+        req = self.current_request
+        self.current_request = None
+        self.routing_matrix[agent][target_node_id] += 1
+
+        if target_node_id == agent:
+            # 留在本地节点：入等待队列并立即循环触发阶段二+三调度
+            node = self.node_map[agent]
+            node.enqueue_waiting(req, self.current_time)
+            self.dispatch_node_waiting_queue(agent)
+        else:
+            # 跨节点转发：按全联通图边权时延投递 TRANSFER_ARRIVAL 事件
+            latency_s = self.get_edge_latency(agent, target_node_id)
+            req.record_routing_hop(target_node_id, latency_s)
+            self._push_event(
+                event_time=self.current_time + latency_s,
+                event_type=EVENT_TRANSFER_ARRIVAL,
+                payload={"request_id": req.request_id, "node_id": target_node_id},
+            )
+
+        self._accumulate_rewards()
+        self._advance_until_next_decision()
+
+    # ------------------------ 观测与全局状态构造 ------------------------
+    def _encode_request_features(self, req: Optional[Request]) -> np.ndarray:
+        if req is None:
+            return np.zeros(self.REQ_FEAT_DIM, dtype=np.float32)
+        tok_scale = float(self.config.TOKEN_LENGTH_SCALE)
+        t_scale = float(self.config.TIME_HORIZON_SCALE_S)
+        rem_slo = max(req.slo_deadline - self.current_time, 0.0)
+        rem_cutoff = max(req.cutoff_deadline - self.current_time, 0.0)
+        return np.array(
+            [
+                req.input_length / tok_scale,
+                req.output_length / tok_scale,
+                rem_slo / t_scale,
+                rem_cutoff / t_scale,
+                float(req.routing_hop_count),
+            ],
+            dtype=np.float32,
+        )
+
+    def _encode_node_features(self, node: EdgeNode) -> np.ndarray:
+        st = node.get_node_state()
+        q_scale = float(self.config.QUEUE_LENGTH_SCALE)
+        tok_scale = float(self.config.TOKEN_LENGTH_SCALE)
+        return np.array(
+            [
+                st["kv_load"],
+                st["slot_load"],
+                st["waiting_len"] / q_scale,
+                st["waiting_input_tokens"] / (tok_scale * q_scale),
+                st["running_len"] / q_scale,
+                st["prefill_len"] / q_scale,
+                st["decode_len"] / q_scale,
+                st["slo_rate"],
+            ],
+            dtype=np.float32,
+        )
+
+    def _encode_node_instances_features(self, node: EdgeNode) -> np.ndarray:
+        feats = np.zeros((self.max_inst_per_node, self.INST_FEAT_DIM), dtype=np.float32)
+        for idx, inst in enumerate(node.instance_list):
+            s = inst.get_state_summary()
+            feats[idx] = np.array(
+                [
+                    s["kv_util"],
+                    s["slot_util"],
+                    s["prefill_count"] / max(float(inst.max_batch_size), 1.0),
+                    s["decode_count"] / max(float(inst.max_batch_size), 1.0),
+                    s["available_kv_gb"] / 80.0,
+                    s["effective_tflops"] / 1000.0,
+                    s["effective_bw_gbps"] / 3500.0,
+                ],
+                dtype=np.float32,
+            )
+        return feats.reshape(-1)
+
+    def observe(self, agent: str) -> Dict[str, np.ndarray]:
+        """返回指定边缘节点的局部观测向量与合法动作掩码。"""
+        node = self.node_map[agent]
+        req = self.current_request if agent == self.agent_selection else None
+        t_scale = float(self.config.TIME_HORIZON_SCALE_S)
+
+        link_latencies = np.array(
+            [self.get_edge_latency(agent, dst) / t_scale for dst in self.edge_node_ids],
+            dtype=np.float32,
+        )
+        local_obs = np.concatenate(
+            [
+                self._encode_request_features(req),
+                self._encode_node_features(node),
+                self._encode_node_instances_features(node),
+                link_latencies,
+            ]
+        ).astype(np.float32)
+        return {
+            "observation": local_obs,
+            "action_mask": self.get_action_mask(agent, req),
+        }
+
+    def state(self) -> np.ndarray:
+        """返回用于 CTDE Critic 的全局状态向量。"""
+        parts = [self._encode_request_features(self.current_request)]
+        for node in self.nodes:
+            parts.append(self._encode_node_features(node))
+        for node in self.nodes:
+            parts.append(self._encode_node_instances_features(node))
+        return np.concatenate(parts).astype(np.float32)
+
+    def _refresh_infos(self) -> None:
+        for agent in self.agents:
+            req = self.current_request if agent == self.agent_selection else None
+            self.infos[agent] = {
+                "agent_index": self.agent_name_mapping[agent],
+                "node_id": agent,
+                "current_time": self.current_time,
+                "request_id": req.request_id if req is not None else None,
+                "action_mask": self.get_action_mask(agent, req),
+            }
+
+    # ------------------------ 便捷整回合运行与统计汇总 ------------------------
+    def run_episode(
+        self,
+        router_policy: Optional[Callable[["EdgeLLMEnv", str, Dict[str, np.ndarray]], int]] = None,
+        seed: Optional[int] = None,
+        episode_idx: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """使用指定跨边缘路由策略跑完一整个回合，便于快速联调与基准对比。"""
+        options = {"episode_idx": episode_idx} if episode_idx is not None else None
+        self.reset(seed=seed, options=options)
+
+        for agent in self.agent_iter():
+            obs, _, termination, truncation, _ = self.last()
+            if termination or truncation:
+                action = None
+            elif router_policy is None:
+                action = self.node_id_to_action[agent]  # 默认留本地处理
+            else:
+                action = int(router_policy(self, agent, obs))
+            self.step(action)
+
+        return self.get_episode_metrics()
+
+    def get_episode_metrics(self) -> Dict[str, Any]:
+        """汇总本回合全部关键性能与调度统计指标。"""
+        total_reqs = len(self.requests)
+        completed = [r for r in self.requests if r.status == Request.STATUS_COMPLETED]
+        dropped = [r for r in self.requests if r.status == Request.STATUS_DROPPED_CUTOFF]
+        slo_met = [r for r in completed if r.is_slo_met()]
+
+        turnaround_times = [r.get_turnaround_time() for r in completed if r.get_turnaround_time() is not None]
+        waiting_times = [r.get_waiting_time() for r in completed if r.get_waiting_time() is not None]
+        ttfts = [r.get_ttft() for r in completed if r.get_ttft() is not None]
+        hops = [r.routing_hop_count for r in self.requests]
+
+        return {
+            "episode_idx": self.episode_idx,
+            "sim_end_time_s": self.current_time,
+            "total_requests": total_reqs,
+            "completed_requests": len(completed),
+            "dropped_requests": len(dropped),
+            "completion_rate": len(completed) / float(total_reqs) if total_reqs > 0 else 0.0,
+            "slo_satisfaction_rate": len(slo_met) / float(total_reqs) if total_reqs > 0 else 0.0,
+            "avg_completion_time_s": float(np.mean(turnaround_times)) if turnaround_times else 0.0,
+            "avg_waiting_time_s": float(np.mean(waiting_times)) if waiting_times else 0.0,
+            "avg_ttft_s": float(np.mean(ttfts)) if ttfts else 0.0,
+            "avg_routing_hops": float(np.mean(hops)) if hops else 0.0,
+            "total_admission_failures": self.total_admission_failures,
+            "routing_matrix": copy.deepcopy(self.routing_matrix),
+            "per_node_completed": {n.node_id: n.completed_count for n in self.nodes},
+            "per_node_dropped": {n.node_id: n.dropped_cutoff_count for n in self.nodes},
+        }
+
+    def render(self) -> None:
+        print(f"\n[仿真时钟 t={self.current_time:.4f}s]")
+        for node in self.nodes:
+            node.print_node_details()
+
+    def close(self) -> None:
+        self.event_queue.clear()

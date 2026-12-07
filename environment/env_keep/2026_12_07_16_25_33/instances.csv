@@ -1,0 +1,16 @@
+﻿instance_id,node_id,gpu_model,model_name
+Edge-1-GPU-1,Edge-1,L40S,Qwen2.5-7B-Instruct
+Edge-1-GPU-2,Edge-1,H100_80GB_SXM,Qwen2.5-7B-Instruct
+Edge-1-GPU-3,Edge-1,L40S,Qwen2.5-7B-Instruct
+Edge-2-GPU-1,Edge-2,L40S,Qwen2.5-7B-Instruct
+Edge-2-GPU-2,Edge-2,A100_80GB_SXM,Qwen2.5-7B-Instruct
+Edge-2-GPU-3,Edge-2,L40S,Qwen2.5-7B-Instruct
+Edge-3-GPU-1,Edge-3,L40S,Qwen2.5-7B-Instruct
+Edge-3-GPU-2,Edge-3,L40S,Qwen2.5-7B-Instruct
+Edge-3-GPU-3,Edge-3,A100_80GB_SXM,Qwen2.5-7B-Instruct
+Edge-4-GPU-1,Edge-4,H100_80GB_SXM,Qwen2.5-7B-Instruct
+Edge-4-GPU-2,Edge-4,H100_80GB_SXM,Qwen2.5-7B-Instruct
+Edge-4-GPU-3,Edge-4,L40S,Qwen2.5-7B-Instruct
+Edge-5-GPU-1,Edge-5,H100_80GB_SXM,Qwen2.5-7B-Instruct
+Edge-5-GPU-2,Edge-5,L40S,Qwen2.5-7B-Instruct
+Edge-5-GPU-3,Edge-5,H100_80GB_SXM,Qwen2.5-7B-Instruct

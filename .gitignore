@@ -1,0 +1,12 @@
+# IDE 与测试/编译缓存
+.idea/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# 数据集与本地测试脚本
+dataset/
+tests/
+
+# 开题报告文档
+董利军开题-LLM推理1.10-PDF.docx

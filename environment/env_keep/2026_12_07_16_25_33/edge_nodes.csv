@@ -1,0 +1,6 @@
+﻿node_id,arrival_role,edge_topology_links
+Edge-1,high,Edge-2(0.038179s); Edge-3(0.064367s); Edge-4(0.025105s); Edge-5(0.086210s)
+Edge-2,high,Edge-1(0.038179s); Edge-3(0.070533s); Edge-4(0.080647s); Edge-5(0.048362s)
+Edge-3,medium,Edge-1(0.064367s); Edge-2(0.070533s); Edge-4(0.097656s); Edge-5(0.091450s)
+Edge-4,low,Edge-1(0.025105s); Edge-2(0.080647s); Edge-3(0.097656s); Edge-5(0.082271s)
+Edge-5,low,Edge-1(0.086210s); Edge-2(0.048362s); Edge-3(0.091450s); Edge-4(0.082271s)
