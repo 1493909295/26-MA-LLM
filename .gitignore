@@ -4,8 +4,9 @@
 __pycache__/
 *.py[cod]
 
-# 数据集与本地测试脚本
+# 数据集、训练结果与本地测试脚本
 dataset/
+result/
 tests/
 
 # 开题报告文档
