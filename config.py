@@ -145,3 +145,49 @@ SAC_LATENCY_COST_WEIGHT = 1.0  # 请求端到端完成时长相对 SLO 时限比
 SAC_SLO_VIOLATION_PENALTY = 1.5  # 请求完成但超过 SLO 时限时额外扣除的违约惩罚。
 SAC_DROP_PENALTY = 3.0  # 已接纳或追踪中的请求异常未能完成时的惩罚值。
 
+
+# ============================= 节点间路由底层配对配置 =============================
+EDGE_ROUTER_NODE_SCHEDULER = "greedy_eq"  # 路由层训练/评估时搭配的节点内调度器：可选 greedy_eq / sac / default。
+EDGE_ROUTER_GREEDY_EQ_MODE = "dynamic"  # 当选用 greedy_eq 时的实例服务能力模式：dynamic（动态均摊）或 static（静态峰值）。
+EDGE_ROUTER_NODE_SAC_CKPT = None  # 当选用 sac 时加载的冻结节点内模型权重路径（相对项目根目录或绝对路径）。
+
+
+# ============================= 节点间 MASAC 基线配置 =============================
+MASAC_DEVICE = "auto"  # MASAC 训练设备：auto 自动优先选 CUDA GPU，可显式设为 cuda:0 / cpu / mps。
+MASAC_USE_AMP = False  # CUDA 上是否开启自动混合精度（小 MLP 默认关闭以保证数值稳健）。
+MASAC_USE_CPU_INFERENCE_SYNC = True  # 是否使用 CPU 轻量推理副本执行单步路由决策，消除仿真循环内 CPU↔GPU 同步开销。
+MASAC_STAGING_FLUSH_SIZE = 64  # CPU 暂存路由经验达到该条数时整块搬运至 GPU 常驻回放池，减少 H2D 传输次数。
+
+MASAC_HIDDEN_DIM = 256  # 共享离散 Actor 与集中式全局 Twin Q Critic 的隐藏层维度。
+MASAC_GAMMA = 0.99  # 跨边缘路由决策的未来回报折扣系数。
+MASAC_TAU = 0.005  # 目标 Critic 网络软更新比例（Polyak 平均系数）。
+MASAC_ACTOR_LR = 3e-4  # 共享 Actor 网络学习率。
+MASAC_CRITIC_LR = 3e-4  # 集中式双 Q Critic 网络学习率。
+MASAC_ALPHA_LR = 3e-4  # 离散策略熵温度参数 alpha 的学习率。
+MASAC_INIT_ALPHA = 0.2  # 离散策略熵温度初值，控制初期探索强度。
+MASAC_TARGET_ENTROPY_RATIO = 0.30  # 目标策略熵占 log(合法动作数) 的比例。
+MASAC_MAX_GRAD_NORM = 5.0  # Actor 与 Critic 反向传播的梯度范数裁剪上限。
+MASAC_POLICY_UPDATE_INTERVAL = 2  # 每更新多少次 Critic，更新一次 Actor 与熵温度 alpha。
+
+MASAC_EPISODES = 200  # 节点间 MASAC 训练总回合数。
+MASAC_REPLAY_CAPACITY = 200000  # GPU 常驻路由经验回放池最大容量（条）。
+MASAC_BATCH_SIZE = 512  # 每次 GPU 梯度更新采样的批量大小（增大 batch 拉高 GPU 利用率）。
+MASAC_WARMUP_STEPS = 2000  # 训练初期采用合法动作均匀随机探索的总路由决策步数。
+MASAC_LEARNING_STARTS = 2048  # 经验池累计达到该条数后开始执行网络参数更新。
+MASAC_TRAIN_EVERY = 32  # 每新增多少次路由决策触发一次 GPU 集中更新。
+MASAC_UPDATES_PER_TRAIN = 8  # 每次触发训练时在 GPU 上连续执行的梯度更新次数。
+MASAC_EPISODE_END_UPDATES = 16  # 每回合结束时额外执行的集中 GPU 更新次数。
+MASAC_LOG_INTERVAL = 1  # 每隔多少回合在终端打印一次训练进度摘要。
+MASAC_CHECKPOINT_INTERVAL = 50  # 每隔多少回合保存一次周期检查点模型。
+MASAC_EVAL_EPISODES = 5  # 训练结束后冻结权重评估与基线对比的测试回合数。
+
+MASAC_COMPLETION_REWARD = 2.5  # 请求最终成功完成时回填给路由决策链的一次性基础正奖励。
+MASAC_LATENCY_COST_WEIGHT = 1.0  # 请求端到端完成时长相对 SLO 时限比值的惩罚权重。
+MASAC_SLO_VIOLATION_PENALTY = 1.5  # 请求完成但超过 SLO 时限时扣除的违约惩罚。
+MASAC_DROP_PENALTY = 4.0  # 请求因超过最大容忍时限被丢弃时扣除的重惩罚。
+MASAC_FORWARD_BASE_PENALTY = 0.05  # 每次跨边缘节点转发的基础开销惩罚。
+MASAC_TRANSFER_LATENCY_WEIGHT = 1.0  # 单跳跨节点传输时延相对时间尺度归一化后的惩罚权重。
+MASAC_MULTIHOP_PENALTY_COEFF = 0.08  # 第 k 跳额外多跳惩罚 coeff * (k - 1)^exp 的系数（抑制无意义循环兜圈）。
+MASAC_MULTIHOP_PENALTY_EXP = 2.0  # 多跳递增惩罚指数 exp（2.0 表示二次递增）。
+
+

@@ -183,6 +183,7 @@ class EdgeLLMEnv(AECEnv):
 
         self.routing_matrix: Dict[str, Dict[str, int]] = {}
         self.recent_instance_feedbacks: List[Dict[str, Any]] = []
+        self.pending_outcome_events: List[Dict[str, Any]] = []
         self.total_admission_failures: int = 0
         self.has_reset: bool = False
 
@@ -294,12 +295,39 @@ class EdgeLLMEnv(AECEnv):
             },
         )
 
+    def _record_outcome_event(self, node_id: str, req: Request) -> None:
+        """记录请求的终局事实（完成或丢弃），供上层节点间路由器按需消费且不与下层回调冲突。"""
+        self.pending_outcome_events.append(
+            {
+                "request_id": req.request_id,
+                "node_id": str(node_id),
+                "status": req.status,
+                "time": float(self.current_time),
+                "turnaround_time_s": req.get_turnaround_time(),
+                "slo_time_s": float(req.slo_time_s),
+                "slo_met": req.is_slo_met(),
+                "drop_reason": req.drop_reason,
+                "routing_hop_count": int(req.routing_hop_count),
+                "cumulative_transfer_latency_s": float(req.cumulative_transfer_latency_s),
+            }
+        )
+
+    def pop_outcome_events(self) -> List[Dict[str, Any]]:
+        """弹出并返回自上次调用以来产生的所有请求终局事件（完成/丢弃）。"""
+        if not self.pending_outcome_events:
+            return []
+        events = self.pending_outcome_events
+        self.pending_outcome_events = []
+        return events
+
     def _notify_completed_requests(self, node_id: str, completed_reqs: List[Request]) -> None:
-        """向外部节点内调度器通知已完成请求，供延迟终局奖励结算。"""
-        if self.on_request_completed is None or not completed_reqs:
+        """记录完成终局事件，并向外部节点内调度器通知已完成请求。"""
+        if not completed_reqs:
             return
         for done_req in completed_reqs:
-            self.on_request_completed(node_id, done_req, self.current_time)
+            self._record_outcome_event(node_id, done_req)
+            if self.on_request_completed is not None:
+                self.on_request_completed(node_id, done_req, self.current_time)
 
     def _sync_all_nodes_to_current_time(self, trigger_dispatch: bool = True) -> List[str]:
         """将所有节点的实例状态同步到 current_time，并在释放资源后按需触发等待队列调度。"""
@@ -412,7 +440,9 @@ class EdgeLLMEnv(AECEnv):
             self._notify_completed_requests(node_id, completed)
             for inst in node.instance_list:
                 self._schedule_instance_completion(inst)
-        node.purge_expired_waiting(self.current_time)
+        expired_reqs = node.purge_expired_waiting(self.current_time)
+        for dropped_req in expired_reqs:
+            self._record_outcome_event(node_id, dropped_req)
 
         admitted_count = 0
         failed_in_round: Set[str] = set()
@@ -468,6 +498,7 @@ class EdgeLLMEnv(AECEnv):
         self.current_time = 0.0
         self.current_request = None
         self.recent_instance_feedbacks = []
+        self.pending_outcome_events = []
         self.total_admission_failures = 0
         self.routing_matrix = {
             src: {dst: 0 for dst in self.edge_node_ids} for src in self.edge_node_ids
@@ -538,6 +569,7 @@ class EdgeLLMEnv(AECEnv):
                     req.mark_dropped(self.current_time, reason="transit_cutoff_expired")
                     node.dropped_queue.push(req)
                     node.dropped_cutoff_count += 1
+                    self._record_outcome_event(node_id, req)
                     continue
 
                 if not self.can_forward_request(req):
@@ -569,12 +601,15 @@ class EdgeLLMEnv(AECEnv):
         """回合收尾：推进残余状态，标记无法再被接纳的残留等待请求并置全体终止。"""
         self._sync_all_nodes_to_current_time(trigger_dispatch=False)
         for node in self.nodes:
-            node.purge_expired_waiting(self.current_time)
+            expired_reqs = node.purge_expired_waiting(self.current_time)
+            for dropped_req in expired_reqs:
+                self._record_outcome_event(node.node_id, dropped_req)
             for req in node.waiting_queue.to_list():
                 node.waiting_queue.remove_by_id(req.request_id)
                 req.mark_dropped(self.current_time, reason="unschedulable_at_episode_end")
                 node.dropped_queue.push(req)
                 node.dropped_cutoff_count += 1
+                self._record_outcome_event(node.node_id, req)
 
         self.current_request = None
         for agent in self.agents:
