@@ -427,16 +427,17 @@ class LLMInstance:
         if self.running_queue.is_empty():
             req.compute_weight = 1.0
             self.iter_progress_time = 0.0
+            self.running_queue.push(req)
         else:
             self._renormalize_running_weights()
             for inflight in self.running_queue:
                 inflight.compute_weight *= 1.0 - alpha
             req.compute_weight = alpha
+            self.running_queue.push(req)
             self._renormalize_running_weights()
 
         req.mark_started(current_time, self.instance_id)
         self.used_kv_bytes += req.get_peak_kv_bytes(self.kv_bytes_per_token)
-        self.running_queue.push(req)
         self._sanitize_resource_usage()
         self.schedule_version += 1
         return True, "ok", completed
