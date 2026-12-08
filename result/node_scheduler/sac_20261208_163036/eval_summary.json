@@ -1,0 +1,19 @@
+{
+  "eval_episodes": 5,
+  "eval_seed_base": 10042,
+  "checkpoint": "C:\\DuYan\\experiment\\26-MA-LLM\\result\\node_scheduler\\sac_20261208_163036\\checkpoints\\best.pt",
+  "hybrid_sac": {
+    "completion_rate": 1.0,
+    "slo_satisfaction_rate": 0.9663999999999999,
+    "avg_completion_time_s": 15.821682363364681,
+    "avg_waiting_time_s": 0.0,
+    "avg_admission_failures": 0.0
+  },
+  "baseline_least_kv": {
+    "completion_rate": 1.0,
+    "slo_satisfaction_rate": 0.9663999999999999,
+    "avg_completion_time_s": 15.676056443844882,
+    "avg_waiting_time_s": 0.0,
+    "avg_admission_failures": 0.0
+  }
+}

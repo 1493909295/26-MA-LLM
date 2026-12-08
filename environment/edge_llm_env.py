@@ -37,6 +37,7 @@ QueueRankerFn = Callable[[EdgeNode, float], List[Request]]
 InstanceSelectorFn = Callable[[EdgeNode, Request, float], Tuple[str, float]]
 AdmissionValidatorFn = Callable[[LLMInstance, Request, float, float], Tuple[bool, str]]
 InstanceFeedbackFn = Callable[[Dict[str, Any]], None]
+RequestCompletedFn = Callable[[str, Request, float], None]
 
 
 class EdgeLLMEnv(AECEnv):
@@ -73,6 +74,7 @@ class EdgeLLMEnv(AECEnv):
         instance_selector: Optional[InstanceSelectorFn] = None,
         admission_validator: Optional[AdmissionValidatorFn] = None,
         on_instance_feedback: Optional[InstanceFeedbackFn] = None,
+        on_request_completed: Optional[RequestCompletedFn] = None,
     ):
         super().__init__()
         self.config = conf if config is None else config
@@ -157,6 +159,7 @@ class EdgeLLMEnv(AECEnv):
         )
         self.admission_validator: Optional[AdmissionValidatorFn] = admission_validator
         self.on_instance_feedback: Optional[InstanceFeedbackFn] = on_instance_feedback
+        self.on_request_completed: Optional[RequestCompletedFn] = on_request_completed
 
         # 4. 运行期状态容器（在 reset 中初始化）
         self.nodes: List[EdgeNode] = []
@@ -198,8 +201,9 @@ class EdgeLLMEnv(AECEnv):
         instance_selector: Optional[InstanceSelectorFn] = None,
         admission_validator: Optional[AdmissionValidatorFn] = None,
         on_instance_feedback: Optional[InstanceFeedbackFn] = None,
+        on_request_completed: Optional[RequestCompletedFn] = None,
     ) -> None:
-        """动态替换阶段二排序器、阶段三实例选择器、接纳校验器与失败反馈回调。"""
+        """动态替换阶段二排序器、阶段三实例选择器、接纳校验器与反馈/完成回调。"""
         if queue_ranker is not None:
             self.queue_ranker = queue_ranker
         if instance_selector is not None:
@@ -208,6 +212,16 @@ class EdgeLLMEnv(AECEnv):
             self.admission_validator = admission_validator
         if on_instance_feedback is not None:
             self.on_instance_feedback = on_instance_feedback
+        if on_request_completed is not None:
+            self.on_request_completed = on_request_completed
+
+    def reset_node_schedulers(self) -> None:
+        """恢复环境默认的 FCFS 队列排序与最空闲实例基线策略（清空自定义回调）。"""
+        self.queue_ranker = self._default_queue_ranker
+        self.instance_selector = self._default_instance_selector
+        self.admission_validator = None
+        self.on_instance_feedback = None
+        self.on_request_completed = None
 
     # ------------------------ 默认阶段二 / 阶段三占位策略 ------------------------
     @staticmethod
@@ -280,12 +294,20 @@ class EdgeLLMEnv(AECEnv):
             },
         )
 
+    def _notify_completed_requests(self, node_id: str, completed_reqs: List[Request]) -> None:
+        """向外部节点内调度器通知已完成请求，供延迟终局奖励结算。"""
+        if self.on_request_completed is None or not completed_reqs:
+            return
+        for done_req in completed_reqs:
+            self.on_request_completed(node_id, done_req, self.current_time)
+
     def _sync_all_nodes_to_current_time(self, trigger_dispatch: bool = True) -> List[str]:
         """将所有节点的实例状态同步到 current_time，并在释放资源后按需触发等待队列调度。"""
         affected_nodes: List[str] = []
         for node in self.nodes:
             completed = node.sync_all_instances(self.current_time)
             if completed:
+                self._notify_completed_requests(node.node_id, completed)
                 affected_nodes.append(node.node_id)
                 for inst in node.instance_list:
                     self._schedule_instance_completion(inst)
@@ -310,6 +332,7 @@ class EdgeLLMEnv(AECEnv):
                 node.completed_count += 1
                 if done_req.is_slo_met():
                     node.slo_met_count += 1
+            self._notify_completed_requests(node.node_id, completed)
             self._schedule_instance_completion(inst)
 
         # 1. 基础硬件资源校验（槽位与峰值 KV Cache）
@@ -384,7 +407,11 @@ class EdgeLLMEnv(AECEnv):
         - 若某条请求校验失败，立即返回失败奖励，将其退回等待队列，并顺延尝试下一条候选请求。
         """
         node = self.node_map[node_id]
-        node.sync_all_instances(self.current_time)
+        completed = node.sync_all_instances(self.current_time)
+        if completed:
+            self._notify_completed_requests(node_id, completed)
+            for inst in node.instance_list:
+                self._schedule_instance_completion(inst)
         node.purge_expired_waiting(self.current_time)
 
         admitted_count = 0
@@ -498,6 +525,7 @@ class EdgeLLMEnv(AECEnv):
                     node.completed_count += 1
                     if done_req.is_slo_met():
                         node.slo_met_count += 1
+                self._notify_completed_requests(node_id, completed)
                 self._schedule_instance_completion(inst)
                 self.dispatch_node_waiting_queue(node_id)
                 continue

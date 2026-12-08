@@ -6,6 +6,9 @@ from pathlib import Path
 BASE_DIR = str(Path(__file__).resolve().parent)  # 项目根目录，作为数据与输出路径基准。
 TRACE_D_PATH = str(Path(BASE_DIR) / "dataset/trace_d_processed.jsonl")  # 工作负载数据集路径（当前仅使用 trace_d）。
 ENV_KEEP_PATH = str(Path(BASE_DIR) / "environment/env_keep")  # 物理环境快照持久化根目录。
+RESULT_DIR = str(Path(BASE_DIR) / "result")  # 实验结果与训练模型输出根目录。
+EDGE_ROUTER_RESULT_DIR = str(Path(BASE_DIR) / "result/edge_router")  # 节点间（边缘路由层）模型与训练日志目录。
+NODE_SCHEDULER_RESULT_DIR = str(Path(BASE_DIR) / "result/node_scheduler")  # 节点内调度层模型与训练日志目录。
 OLD_ENV_PATH = None  # 历史物理环境快照目录；None 表示生成新环境，填写快照目录则直接加载旧环境。
 SAVE_GENERATED_ENV = True  # 生成新环境时是否自动持久化保存快照至 ENV_KEEP_PATH，供后续复现。
 
@@ -74,8 +77,8 @@ MAX_COMPUTE_SHARE = 1.0 - 1e-3  # 算力份额 alpha 上界裁剪值，避免挤
 
 
 # ============================= 工作负载与到达分布 =============================
-NUM_REQUESTS = 500  # 每回合从 trace_d 中抽样生成的请求总数。
-LAMBDA_RATE = 2.0  # 全局泊松到达率（请求/秒）；各边缘节点按到达权重分流。
+NUM_REQUESTS = 1000  # 每回合从 trace_d 中抽样生成的请求总数。
+LAMBDA_RATE = 15.0  # 全局泊松到达率（请求/秒）；各边缘节点按到达权重分流。
 NODE_ARRIVAL_MODE = "heterogeneous"  # 到达分配模式：heterogeneous 按角色权重分配，uniform 均匀分配。
 NODE_ARRIVAL_ROLE_BY_ID = {  # 各边缘节点的到达负载等级（对齐开题实验设定）。
     "Edge-1": "high",  # Edge-1 为高到达率节点。
@@ -101,3 +104,44 @@ INSTANCE_ADMISSION_FAIL_REWARD = -1.0  # 阶段三所选实例与算力策略校
 # ============================= 随机种子与复现控制 =============================
 SEED = 42  # 拓扑生成、请求采样与到达过程的基础随机种子。
 VARY_EPISODE_SEED = True  # 是否按回合号递增随机种子，使各回合产生不同但可复现的请求流。
+
+
+# ============================= 节点内 SAC 调度器配置 =============================
+SAC_DEVICE = "auto"  # 训练设备：auto 自动优先选 CUDA GPU，可显式设为 cuda:0 / cpu / mps。
+SAC_USE_AMP = False  # CUDA 上是否开启自动混合精度（小 MLP 默认关闭以保证数值稳健，大模型可开启）。
+SAC_USE_CPU_INFERENCE_SYNC = True  # 是否使用 CPU 轻量推理副本执行单步选动作，消除仿真循环内 CPU↔GPU 同步开销。
+SAC_STAGING_FLUSH_SIZE = 64  # CPU 暂存经验达到该条数时整块搬运至 GPU 常驻回放池，减少 H2D 传输次数。
+SAC_TRAIN_ARRIVAL_MODE = "uniform"  # 节点内 SAC 独立训练时的到达分配模式：uniform 表示各节点均等采用 medium 到达率。
+SAC_TRAIN_LAMBDA_RATE = None  # 节点内 SAC 独立训练时的全网到达率（请求/秒）；None 表示按 medium 节点等效到达率自动折算。
+SAC_LOCAL_ARRIVAL_WINDOW_S = 30.0  # 计算节点近期本地到达强度的滑动时间窗口长度（秒）。
+
+SAC_HIDDEN_DIM = 128  # Hybrid-SAC Actor 与双 Q Critic 的隐藏层维度。
+SAC_GAMMA = 0.98  # 节点内调度决策的未来回报折扣系数。
+SAC_TAU = 0.005  # 目标 Critic 网络软更新比例（Polyak 平均系数）。
+SAC_ACTOR_LR = 3e-4  # Actor 网络学习率。
+SAC_CRITIC_LR = 3e-4  # 双 Q Critic 网络学习率。
+SAC_ALPHA_LR = 3e-4  # 离散与连续熵温度参数（alpha_d / alpha_c）的学习率。
+SAC_INIT_ALPHA_D = 0.2  # 离散分支（实例选择）熵温度初值。
+SAC_INIT_ALPHA_C = 0.2  # 连续分支（算力份额）熵温度初值。
+SAC_TARGET_ENTROPY_RATIO_D = 0.35  # 离散分支目标熵占 log(有效实例数) 的比例。
+SAC_TARGET_ENTROPY_C = -0.5  # 连续分支（1 维算力份额）的目标熵。
+SAC_MAX_GRAD_NORM = 5.0  # Actor 与 Critic 反向传播的梯度范数裁剪上限。
+SAC_POLICY_UPDATE_INTERVAL = 2  # 每更新多少次 Critic，更新一次 Actor 与双熵温度。
+
+SAC_EPISODES = 200  # 节点内 SAC 独立训练的总回合数。
+SAC_REPLAY_CAPACITY = 100000  # GPU 常驻经验回放池最大容量（条）。
+SAC_BATCH_SIZE = 512  # 每次 GPU 梯度更新采样的批量大小（增大 batch 以提升 GPU 利用率）。
+SAC_WARMUP_STEPS = 1000  # 训练初期采用随机探索采样动作的总决策步数。
+SAC_LEARNING_STARTS = 1024  # 经验池累计达到该条数后开始执行网络参数更新。
+SAC_TRAIN_EVERY = 32  # 每新增多少次决策触发一次 GPU 集中更新（减少仿真与训练频繁切换）。
+SAC_UPDATES_PER_TRAIN = 8  # 每次触发训练时在 GPU 上连续执行的梯度更新次数。
+SAC_EPISODE_END_UPDATES = 16  # 每回合结束时额外执行的集中 GPU 更新次数。
+SAC_LOG_INTERVAL = 1  # 每隔多少回合在终端打印一次训练进度摘要。
+SAC_CHECKPOINT_INTERVAL = 50  # 每隔多少回合保存一次周期检查点模型。
+SAC_EVAL_EPISODES = 5  # 训练结束后冻结权重评估与基线对比的测试回合数。
+
+SAC_COMPLETION_REWARD = 2.0  # 请求在实例上成功完成时获得的一次性基础正奖励。
+SAC_LATENCY_COST_WEIGHT = 1.0  # 请求端到端完成时长相对 SLO 时限比值的惩罚权重。
+SAC_SLO_VIOLATION_PENALTY = 1.5  # 请求完成但超过 SLO 时限时额外扣除的违约惩罚。
+SAC_DROP_PENALTY = 3.0  # 已接纳或追踪中的请求异常未能完成时的惩罚值。
+

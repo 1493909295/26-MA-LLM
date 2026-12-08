@@ -1,0 +1,21 @@
+{
+  "algorithm": "Hybrid-SAC (Node Scheduler)",
+  "queue_policy": "FCFS",
+  "router_policy": "Local-Only",
+  "platform": "Windows-10-10.0.26300-SP0",
+  "python": "3.10.20",
+  "torch": "2.11.0+cu128",
+  "device": "cuda:0",
+  "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+  "env_snapshot_path": "C:\\DuYan\\experiment\\26-MA-LLM\\environment\\env_keep\\2026_12_08_16_30_36",
+  "num_edge_nodes": 5,
+  "max_inst_per_node": 3,
+  "arrival_mode": "uniform",
+  "lambda_rate_global": 2.0,
+  "lambda_rate_per_node": 0.4,
+  "num_requests_per_ep": 500,
+  "episodes": 200,
+  "batch_size": 512,
+  "hidden_dim": 128,
+  "seed": 42
+}
