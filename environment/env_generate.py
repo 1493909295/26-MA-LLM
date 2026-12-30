@@ -1,4 +1,4 @@
-"""物理环境生成、快照持久化/恢复（EnvGenerator / UseOldEnv）与工作负载生成。"""
+"""物理环境生成、快照持久化/恢复（EnvGenerator / UseOldEnv）与双字段工作负载生成。"""
 from datetime import datetime
 from functools import lru_cache
 import json
@@ -14,13 +14,27 @@ import pandas as pd
 import config as conf
 from environment.edge_node import EdgeNode
 from environment.instance import LLMInstance
-from environment.request import Request
+from environment.request import QUANTILE_KEYS, Request
+
+
+_GAUSS_Z_SCORES = {
+    "q10": -1.28155,
+    "q25": -0.67449,
+    "q50": 0.0,
+    "q75": 0.67449,
+    "q90": 1.28155,
+    "q95": 1.64485,
+}
 
 
 # ============================= 离线轨迹加载与请求流生成 =============================
 @lru_cache(maxsize=4)
 def load_trace_dataset(trace_path: str) -> Tuple[Dict[str, Any], ...]:
-    """读取并缓存 JSONL 轨迹数据集（当前仅使用 trace_d_processed.jsonl，不滤除超长输入）。"""
+    """
+    读取并缓存双字段 JSONL 轨迹数据集（默认 sharegpt_qwen25_7b_lengths.jsonl）：
+    - 自动跳过 true_output_length 为空的超长过滤记录；
+    - 校验必要字段（input_length、true_output_length/output_length）。
+    """
     path = Path(trace_path)
     if not path.exists():
         raise FileNotFoundError(f"工作负载数据集不存在: {trace_path}")
@@ -32,13 +46,19 @@ def load_trace_dataset(trace_path: str) -> Tuple[Dict[str, Any], ...]:
             if not line:
                 continue
             item = json.loads(line)
-            for field in ("request_id", "input_length", "output_length", "duration", "SLO_time", "cutoff_time"):
-                if field not in item:
-                    raise ValueError(f"{path.name} 第 {line_no} 行缺少必要字段: {field}")
+            if "input_length" not in item:
+                raise ValueError(f"{path.name} 第 {line_no} 行缺少必要字段: input_length")
+
+            true_out = item.get("true_output_length", item.get("output_length"))
+            if true_out is None:
+                continue  # 跳过因输入超限未推理的记录
+
+            if int(item["input_length"]) <= 0 or int(true_out) <= 0:
+                continue
             records.append(item)
 
     if not records:
-        raise ValueError(f"工作负载数据集为空: {trace_path}")
+        raise ValueError(f"工作负载数据集无有效样本: {trace_path}")
     return tuple(records)
 
 
@@ -69,6 +89,86 @@ def _compute_node_arrival_probs(
     return weight_arr / total
 
 
+def _build_observed_prediction(
+    rec: Dict[str, Any],
+    true_out: int,
+    pred_mode: str,
+    noise_rng: np.random.Generator,
+    noise_std: float,
+    bias_factor: float,
+) -> Tuple[float, float, Dict[str, float]]:
+    """
+    根据 PRED_OBS_MODE 生成调度器可见的预测输出长度分布（与真实到达流完全解耦）：
+    - real_qrf       : 使用数据集中实测的开源 JITServe QRF 预测值；
+    - oracle         : 理论上限，全部填入真实输出长度（零不确定性）；
+    - gaussian_noise : 在真值上注入受控乘性高斯噪声 N(0, sigma^2)；
+    - bias           : 在真值上施加系统性高低估偏移 beta * true_out；
+    - coarse_3bin    : 极弱 3 档粗粒度预测（短/中/长三档）；
+    - none           : 无长度预测下界（全部置 0.0）。
+    """
+    mode = str(pred_mode).strip().lower()
+    true_f = float(true_out)
+
+    if mode == "real_qrf":
+        pm = rec.get("pred_mean")
+        ps = rec.get("pred_std")
+        pq = rec.get("pred_quantiles")
+        mean_val = max(float(pm), 0.0) if pm is not None else true_f
+        std_val = max(float(ps), 0.0) if ps is not None else 0.0
+        if isinstance(pq, dict):
+            quantiles = {
+                k: max(float(pq.get(k, mean_val)), 0.0) for k in QUANTILE_KEYS
+            }
+        else:
+            quantiles = {k: mean_val for k in QUANTILE_KEYS}
+        return mean_val, std_val, quantiles
+
+    if mode == "oracle":
+        return true_f, 0.0, {k: true_f for k in QUANTILE_KEYS}
+
+    if mode == "gaussian_noise":
+        sigma = max(float(noise_std), 0.0)
+        delta = float(noise_rng.normal(0.0, sigma)) if sigma > 0.0 else 0.0
+        p_mean = float(np.clip(true_f * (1.0 + delta), 1.0, 4096.0))
+        p_std = p_mean * sigma
+        quantiles = {
+            k: float(np.clip(p_mean + _GAUSS_Z_SCORES[k] * p_std, 1.0, 4096.0))
+            for k in QUANTILE_KEYS
+        }
+        return p_mean, p_std, quantiles
+
+    if mode == "bias":
+        beta = max(float(bias_factor), 0.0)
+        p_mean = float(np.clip(true_f * beta, 1.0, 4096.0))
+        return p_mean, 0.0, {k: p_mean for k in QUANTILE_KEYS}
+
+    if mode == "coarse_3bin":
+        if true_out < 256:
+            p_mean, lo, hi = 128.0, 32.0, 256.0
+        elif true_out < 768:
+            p_mean, lo, hi = 512.0, 256.0, 768.0
+        else:
+            p_mean, lo, hi = 1200.0, 768.0, 1800.0
+        p_std = 0.25 * (hi - lo)
+        quantiles = {
+            "q10": lo,
+            "q25": lo + 0.25 * (hi - lo),
+            "q50": p_mean,
+            "q75": lo + 0.75 * (hi - lo),
+            "q90": hi,
+            "q95": hi,
+        }
+        return p_mean, p_std, quantiles
+
+    if mode == "none":
+        return 0.0, 0.0, {k: 0.0 for k in QUANTILE_KEYS}
+
+    raise ValueError(
+        f"不支持的 PRED_OBS_MODE={pred_mode}，可选: "
+        "real_qrf / oracle / gaussian_noise / bias / coarse_3bin / none"
+    )
+
+
 def generate_requests(
     num_requests: int,
     lambda_rate: float,
@@ -79,13 +179,15 @@ def generate_requests(
     arrival_role_weights: Optional[Dict[str, float]] = None,
     rng: Optional[np.random.Generator] = None,
     episode_prefix: str = "",
+    config=None,
 ) -> List[Request]:
     """
-    从 trace_d_processed.jsonl 抽样生成单个回合的泊松到达请求流：
-    - 毫秒字段（duration / SLO_time / cutoff_time）自动换算为秒；
-    - 为每条请求分配不可变的初始到达边缘节点 origin_node_id；
-    - 返回按 arrive_time 升序排列的 Request 列表。
+    从双字段轨迹数据集抽样生成单个回合的泊松到达请求流：
+    - 先固定抽样到达时刻、源节点与真实轨迹，再独立生成预测观测分布，确保不同 PRED_OBS_MODE 下
+      同种子请求流严格对齐（便于预测误差敏感性对比实验）；
+    - 按解耦公式分配 TTFT / TPOT 软 SLO（完全不依赖未知的真实输出长度）。
     """
+    cfg = conf if config is None else config
     num_requests = int(num_requests)
     lambda_rate = float(lambda_rate)
     if num_requests <= 0:
@@ -96,16 +198,28 @@ def generate_requests(
     records = load_trace_dataset(trace_path)
     generator = np.random.default_rng() if rng is None else rng
 
-    role_map = conf.NODE_ARRIVAL_ROLE_BY_ID if arrival_role_by_id is None else arrival_role_by_id
+    role_map = cfg.NODE_ARRIVAL_ROLE_BY_ID if arrival_role_by_id is None else arrival_role_by_id
     role_weights = (
-        conf.NODE_ARRIVAL_ROLE_WEIGHTS if arrival_role_weights is None else arrival_role_weights
+        cfg.NODE_ARRIVAL_ROLE_WEIGHTS if arrival_role_weights is None else arrival_role_weights
     )
     node_probs = _compute_node_arrival_probs(node_ids, arrival_mode, role_map, role_weights)
 
+    # 1. 先抽样与预测模式无关的到达过程与真实请求样本（保证跨模式严格同流）
     sampled_indices = generator.integers(low=0, high=len(records), size=num_requests)
     inter_arrivals = generator.exponential(scale=1.0 / lambda_rate, size=num_requests)
     arrival_times = np.cumsum(inter_arrivals)
     origin_indices = generator.choice(len(node_ids), size=num_requests, p=node_probs)
+
+    # 2. 为预测噪声派生独立子 RNG，避免噪声采样扰乱后续外部随机数状态
+    noise_seed = int(generator.integers(0, 2**31 - 1))
+    noise_rng = np.random.default_rng(noise_seed)
+
+    pred_mode = str(getattr(cfg, "PRED_OBS_MODE", "real_qrf"))
+    noise_std = float(getattr(cfg, "PRED_NOISE_STD", 0.30))
+    bias_factor = float(getattr(cfg, "PRED_BIAS_FACTOR", 1.0))
+    ttft_base = float(getattr(cfg, "TTFT_SLO_BASE_S", 2.0))
+    ttft_per_tok = float(getattr(cfg, "TTFT_SLO_PER_TOKEN_S", 0.001))
+    tpot_slo = float(getattr(cfg, "TPOT_SLO_S", 0.06))
 
     prefix = f"{episode_prefix}__" if episode_prefix else ""
     requests: List[Request] = []
@@ -114,15 +228,30 @@ def generate_requests(
         origin_node = str(node_ids[int(origin_indices[idx])])
         req_id = f"{prefix}req_{idx:06d}"
 
+        in_len = max(int(rec["input_length"]), 1)
+        true_out = max(int(rec.get("true_output_length", rec.get("output_length"))), 1)
+        pred_mean, pred_std, pred_quantiles = _build_observed_prediction(
+            rec=rec,
+            true_out=true_out,
+            pred_mode=pred_mode,
+            noise_rng=noise_rng,
+            noise_std=noise_std,
+            bias_factor=bias_factor,
+        )
+        ttft_slo_s = ttft_base + ttft_per_tok * float(in_len)
+        source_id = rec.get("source_id", rec.get("request_id"))
+
         req = Request(
             request_id=req_id,
-            input_length=int(rec["input_length"]),
-            output_length=int(rec["output_length"]),
-            ref_duration_s=float(rec["duration"]) / 1000.0,
-            slo_time_s=float(rec["SLO_time"]) / 1000.0,
-            cutoff_time_s=float(rec["cutoff_time"]) / 1000.0,
+            input_length=in_len,
+            true_output_length=true_out,
+            ttft_slo_s=ttft_slo_s,
+            tpot_slo_s=tpot_slo,
+            pred_mean=pred_mean,
+            pred_std=pred_std,
+            pred_quantiles=pred_quantiles,
             req_type=str(rec.get("type", "text")),
-            source_trace_id=int(rec["request_id"]),
+            source_trace_id=str(source_id) if source_id is not None else None,
             origin_node_id=origin_node,
             current_node_id=origin_node,
         )
