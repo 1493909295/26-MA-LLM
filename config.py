@@ -81,9 +81,9 @@ MAX_COMPUTE_SHARE = 1.0 - 1e-3  # 算力份额 alpha 上界裁剪值，避免挤
 
 
 # ============================= 软违约 SLO、动态显存与预测模式配置 =============================
-TTFT_SLO_BASE_S = 2.0  # 首 Token 响应时限基础项（秒）；设 PER_TOKEN=0.0 即退化为纯常数 TTFT SLO。
-TTFT_SLO_PER_TOKEN_S = 0.001  # 首 Token 响应时限随输入长度放宽的斜率（秒/token）。
-TPOT_SLO_S = 0.06  # 每生成 Token 平均时延上限（秒/token，0.06s 对应约 16.7 tok/s）。
+TTFT_SLO_BASE_S = 1.0  # 首 Token 响应时限基础项（秒）；设 PER_TOKEN=0.0 即退化为纯常数 TTFT SLO。
+TTFT_SLO_PER_TOKEN_S = 0.0005  # 首 Token 响应时限随输入长度放宽的斜率（秒/token）。
+TPOT_SLO_S = 0.020  # 每生成 Token 平均时延上限（秒/token，0.020s 对应 50 tok/s）。
 
 KV_ADMISSION_QUANTILE = "none"  # 入批基础 KV 准入模式：none 对齐原生 vLLM（仅查槽位与物理输入显存）；可选 q95 / q90 / q75 / q50 / mean。
 KV_OVERCOMMIT_RATIO = 1.0  # 预测显存准入允许的超卖比例（1.0 表示不主动超卖，>1.0 允许适度超卖）。
@@ -96,7 +96,7 @@ PRED_BIAS_FACTOR = 1.0  # 当 PRED_OBS_MODE="bias" 时施加的系统性偏移�
 
 # ============================= 工作负载与到达分布 =============================
 NUM_REQUESTS = 1000  # 每回合从默认数据集抽样生成的请求总数。
-LAMBDA_RATE = 15.0  # 全局泊松到达率（请求/秒）；各边缘节点按到达权重分流。
+LAMBDA_RATE = 45.0  # 全局泊松到达率（请求/秒）；各边缘节点按到达权重分流。
 NODE_ARRIVAL_MODE = "heterogeneous"  # 到达分配模式：heterogeneous 按角色权重分配，uniform 均匀分配。
 NODE_ARRIVAL_ROLE_BY_ID = {  # 各边缘节点的到达负载等级（对齐开题实验设定）。
     "Edge-1": "high",  # Edge-1 为高到达率节点。
@@ -179,7 +179,7 @@ MASAC_USE_CPU_INFERENCE_SYNC = True  # 是否使用 CPU 轻量推理副本执行
 MASAC_STAGING_FLUSH_SIZE = 64  # CPU 暂存路由经验达到该条数时整块搬运至 GPU 常驻回放池，减少 H2D 传输次数。
 
 MASAC_HIDDEN_DIM = 256  # 共享离散 Actor 与集中式全局 Twin Q Critic 的隐藏层维度。
-MASAC_GAMMA = 0.99  # 跨边缘路由决策的未来回报折扣系数。
+MASAC_GAMMA = 0.90  # 跨边缘路由决策的未来回报折扣系数（聚焦局部排队视野，抑制 Critic 方差）。
 MASAC_TAU = 0.005  # 目标 Critic 网络软更新比例（Polyak 平均系数）。
 MASAC_ACTOR_LR = 3e-4  # 共享 Actor 网络学习率。
 MASAC_CRITIC_LR = 3e-4  # 集中式双 Q Critic 网络学习率。
@@ -189,7 +189,7 @@ MASAC_TARGET_ENTROPY_RATIO = 0.30  # 目标策略熵占 log(合法动作数) 的
 MASAC_MAX_GRAD_NORM = 5.0  # Actor 与 Critic 反向传播的梯度范数裁剪上限。
 MASAC_POLICY_UPDATE_INTERVAL = 2  # 每更新多少次 Critic，更新一次 Actor 与熵温度 alpha。
 
-MASAC_EPISODES = 200  # 节点间 MASAC 训练总回合数。
+MASAC_EPISODES = 400  # 节点间 MASAC 训练总回合数。
 MASAC_REPLAY_CAPACITY = 200000  # GPU 常驻路由经验回放池最大容量（条）。
 MASAC_BATCH_SIZE = 512  # 每次 GPU 梯度更新采样的批量大小（增大 batch 拉高 GPU 利用率）。
 MASAC_WARMUP_STEPS = 2000  # 训练初期采用合法动作均匀随机探索的总路由决策步数。
@@ -198,16 +198,16 @@ MASAC_TRAIN_EVERY = 32  # 每新增多少次路由决策触发一次 GPU 集中�
 MASAC_UPDATES_PER_TRAIN = 8  # 每次触发训练时在 GPU 上连续执行的梯度更新次数。
 MASAC_EPISODE_END_UPDATES = 16  # 每回合结束时额外执行的集中 GPU 更新次数。
 MASAC_LOG_INTERVAL = 1  # 每隔多少回合在终端打印一次训练进度摘要。
-MASAC_CHECKPOINT_INTERVAL = 50  # 每隔多少回合保存一次周期检查点模型。
+MASAC_CHECKPOINT_INTERVAL = 200  # 每隔多少回合保存一次周期检查点模型。
 MASAC_EVAL_EPISODES = 5  # 训练结束后冻结权重评估与基线对比的测试回合数。
 
-MASAC_COMPLETION_REWARD = 2.5  # 请求最终成功完成时回填给路由决策链的一次性基础正奖励。
+MASAC_COMPLETION_REWARD = 0.5  # 请求最终成功完成时回填给路由决策链的基础正奖励（零中心化防 Q 值虚高）。
 MASAC_LATENCY_COST_WEIGHT = 0.5  # 请求端到端完成时长相对等效 SLO 预算比值的惩罚权重。
 MASAC_SLO_OVERAGE_WEIGHT = 1.0  # TTFT / TPOT 连续超标程度的平滑惩罚权重（防违约摆烂、压缩尾延迟）。
 MASAC_TTFT_VIOLATION_PENALTY = 1.0  # 请求发生 TTFT 软违约时扣除的门槛惩罚。
 MASAC_TPOT_VIOLATION_PENALTY = 1.0  # 请求发生 TPOT 软违约时扣除的门槛惩罚。
 MASAC_PREEMPTION_PENALTY = 1.5  # 请求全程每遭遇 1 次 OOM 抢占重算扣除的显存超卖惩罚。
-MASAC_FORWARD_BASE_PENALTY = 0.05  # 每次跨边缘节点转发的基础开销惩罚。
+MASAC_FORWARD_BASE_PENALTY = 0.10  # 每次跨边缘节点转发的基础开销惩罚。
 MASAC_TRANSFER_LATENCY_WEIGHT = 1.0  # 单跳跨节点传输时延相对时间尺度归一化后的惩罚权重。
 MASAC_MULTIHOP_PENALTY_COEFF = 0.08  # 第 k 跳额外多跳惩罚 coeff * (k - 1)^exp 的系数（抑制无意义循环兜圈）。
 MASAC_MULTIHOP_PENALTY_EXP = 2.0  # 多跳递增惩罚指数 exp（2.0 表示二次递增）。

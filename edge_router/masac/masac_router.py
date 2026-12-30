@@ -163,7 +163,7 @@ class PendingRouteTracker:
         return resolved_hops
 
     def finalize_episode(self) -> float:
-        """回合结束时闭合各智能体最后一步（done=True）并清理未闭合请求记录。"""
+        """回合结束时闭合各智能体最后一步（有限请求数截断置 done=False 保留 bootstrap）并清理记录。"""
         # 1. 兜底处理未收到终局事件的残余请求（软违约无丢弃模式下理论上为空）
         fallback_ev = {"status": "UNFINISHED"}
         for req_id in list(self._hops_by_request.keys()):
@@ -174,13 +174,13 @@ class PendingRouteTracker:
                 self.episode_rewards.append(reward)
                 self._try_commit(rec)
 
-        # 2. 闭合每个智能体的最后一次路由决策
+        # 2. 闭合每个智能体的最后一次路由决策（人为截断，不置 done=True 避免 Critic TD 悬崖）
         for rec in self._last_hop_by_agent.values():
             if not rec["next_ready"]:
                 rec["next_local_obs"] = rec["local_obs"]
                 rec["next_global_state"] = rec["global_state"]
                 rec["next_mask"] = rec["action_mask"]
-                rec["done"] = True
+                rec["done"] = False
                 rec["next_ready"] = True
                 self._try_commit(rec)
 
