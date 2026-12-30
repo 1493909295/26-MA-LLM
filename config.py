@@ -4,7 +4,11 @@ from pathlib import Path
 
 # ============================= 路径与数据配置 =============================
 BASE_DIR = str(Path(__file__).resolve().parent)  # 项目根目录，作为数据与输出路径基准。
-TRACE_D_PATH = str(Path(BASE_DIR) / "dataset/trace_d_processed.jsonl")  # 工作负载数据集路径（当前仅使用 trace_d）。
+SHAREGPT_TRACE_PATH = str(
+    Path(BASE_DIR) / "dataset/sharegpt/sharegpt_qwen25_7b_lengths.jsonl"
+)  # ShareGPT + Qwen2.5-7B 实测与 QRF 预测双字段工作负载数据集路径。
+TRACE_PATH = SHAREGPT_TRACE_PATH  # 默认工作负载数据集路径。
+TRACE_D_PATH = str(Path(BASE_DIR) / "dataset/trace_d_processed.jsonl")  # 历史遗留 trace_d 数据集路径（仅作兼容留存）。
 ENV_KEEP_PATH = str(Path(BASE_DIR) / "environment/env_keep")  # 物理环境快照持久化根目录。
 RESULT_DIR = str(Path(BASE_DIR) / "result")  # 实验结果与训练模型输出根目录。
 EDGE_ROUTER_RESULT_DIR = str(Path(BASE_DIR) / "result/edge_router")  # 节点间（边缘路由层）模型与训练日志目录。
@@ -76,8 +80,22 @@ MIN_COMPUTE_SHARE = 1e-3  # 算力份额 alpha 下界裁剪值，防止除零。
 MAX_COMPUTE_SHARE = 1.0 - 1e-3  # 算力份额 alpha 上界裁剪值，避免挤占在途权重归零。
 
 
+# ============================= 软违约 SLO、动态显存与预测模式配置 =============================
+TTFT_SLO_BASE_S = 2.0  # 首 Token 响应时限基础项（秒）；设 PER_TOKEN=0.0 即退化为纯常数 TTFT SLO。
+TTFT_SLO_PER_TOKEN_S = 0.001  # 首 Token 响应时限随输入长度放宽的斜率（秒/token）。
+TPOT_SLO_S = 0.06  # 每生成 Token 平均时延上限（秒/token，0.06s 对应约 16.7 tok/s）。
+
+KV_ADMISSION_QUANTILE = "q90"  # 入批基础 KV 准入使用的预测上界：可选 q95 / q90 / q75 / q50 / mean / none。
+KV_OVERCOMMIT_RATIO = 1.0  # 预测显存准入允许的超卖比例（1.0 表示不主动超卖，>1.0 允许适度超卖）。
+PREEMPTION_MODE = "recompute"  # 物理显存溢出时的抢占策略（当前采用 vLLM 默认重算模式 recompute）。
+
+PRED_OBS_MODE = "real_qrf"  # 观测与准入使用的预测模式：real_qrf / oracle / gaussian_noise / bias / coarse_3bin / none。
+PRED_NOISE_STD = 0.30  # 当 PRED_OBS_MODE="gaussian_noise" 时注入的乘性高斯噪声标准差 sigma。
+PRED_BIAS_FACTOR = 1.0  # 当 PRED_OBS_MODE="bias" 时施加的系统性偏移系数 beta（<1 低估，>1 高估）。
+
+
 # ============================= 工作负载与到达分布 =============================
-NUM_REQUESTS = 1000  # 每回合从 trace_d 中抽样生成的请求总数。
+NUM_REQUESTS = 1000  # 每回合从默认数据集抽样生成的请求总数。
 LAMBDA_RATE = 15.0  # 全局泊松到达率（请求/秒）；各边缘节点按到达权重分流。
 NODE_ARRIVAL_MODE = "heterogeneous"  # 到达分配模式：heterogeneous 按角色权重分配，uniform 均匀分配。
 NODE_ARRIVAL_ROLE_BY_ID = {  # 各边缘节点的到达负载等级（对齐开题实验设定）。
@@ -140,10 +158,12 @@ SAC_LOG_INTERVAL = 1  # 每隔多少回合在终端打印一次训练进度摘�
 SAC_CHECKPOINT_INTERVAL = 50  # 每隔多少回合保存一次周期检查点模型。
 SAC_EVAL_EPISODES = 5  # 训练结束后冻结权重评估与基线对比的测试回合数。
 
-SAC_COMPLETION_REWARD = 2.0  # 请求在实例上成功完成时获得的一次性基础正奖励。
-SAC_LATENCY_COST_WEIGHT = 1.0  # 请求端到端完成时长相对 SLO 时限比值的惩罚权重。
-SAC_SLO_VIOLATION_PENALTY = 1.5  # 请求完成但超过 SLO 时限时额外扣除的违约惩罚。
-SAC_DROP_PENALTY = 3.0  # 已接纳或追踪中的请求异常未能完成时的惩罚值。
+SAC_COMPLETION_REWARD = 2.5  # 请求在实例上成功完成时获得的一次性基础正奖励。
+SAC_LATENCY_COST_WEIGHT = 0.5  # 请求端到端完成时长相对等效 SLO 预算比值的惩罚权重。
+SAC_SLO_OVERAGE_WEIGHT = 1.0  # TTFT / TPOT 连续超标程度的平滑惩罚权重（防违约摆烂、压缩尾延迟）。
+SAC_TTFT_VIOLATION_PENALTY = 1.0  # 请求发生 TTFT 软违约时扣除的门槛惩罚。
+SAC_TPOT_VIOLATION_PENALTY = 1.0  # 请求发生 TPOT 软违约时扣除的门槛惩罚。
+SAC_PREEMPTION_PENALTY = 1.5  # 请求在实例上遭遇单次 OOM 抢占重算时的即时惩罚。
 
 
 # ============================= 节点间路由底层配对配置 =============================
@@ -182,9 +202,11 @@ MASAC_CHECKPOINT_INTERVAL = 50  # 每隔多少回合保存一次周期检查点�
 MASAC_EVAL_EPISODES = 5  # 训练结束后冻结权重评估与基线对比的测试回合数。
 
 MASAC_COMPLETION_REWARD = 2.5  # 请求最终成功完成时回填给路由决策链的一次性基础正奖励。
-MASAC_LATENCY_COST_WEIGHT = 1.0  # 请求端到端完成时长相对 SLO 时限比值的惩罚权重。
-MASAC_SLO_VIOLATION_PENALTY = 1.5  # 请求完成但超过 SLO 时限时扣除的违约惩罚。
-MASAC_DROP_PENALTY = 4.0  # 请求因超过最大容忍时限被丢弃时扣除的重惩罚。
+MASAC_LATENCY_COST_WEIGHT = 0.5  # 请求端到端完成时长相对等效 SLO 预算比值的惩罚权重。
+MASAC_SLO_OVERAGE_WEIGHT = 1.0  # TTFT / TPOT 连续超标程度的平滑惩罚权重（防违约摆烂、压缩尾延迟）。
+MASAC_TTFT_VIOLATION_PENALTY = 1.0  # 请求发生 TTFT 软违约时扣除的门槛惩罚。
+MASAC_TPOT_VIOLATION_PENALTY = 1.0  # 请求发生 TPOT 软违约时扣除的门槛惩罚。
+MASAC_PREEMPTION_PENALTY = 1.5  # 请求全程每遭遇 1 次 OOM 抢占重算扣除的显存超卖惩罚。
 MASAC_FORWARD_BASE_PENALTY = 0.05  # 每次跨边缘节点转发的基础开销惩罚。
 MASAC_TRANSFER_LATENCY_WEIGHT = 1.0  # 单跳跨节点传输时延相对时间尺度归一化后的惩罚权重。
 MASAC_MULTIHOP_PENALTY_COEFF = 0.08  # 第 k 跳额外多跳惩罚 coeff * (k - 1)^exp 的系数（抑制无意义循环兜圈）。
