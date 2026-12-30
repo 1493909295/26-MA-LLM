@@ -1,4 +1,4 @@
-"""边缘节点模型（EdgeNode），管理本节点等待队列与下属多张 GPU 实例。"""
+"""边缘节点模型（EdgeNode）：管理本节点等待队列、多卡实例推进与 OOM 抢占回收。"""
 from typing import Dict, List, Optional, Tuple
 
 from environment.instance import LLMInstance
@@ -16,24 +16,26 @@ class EdgeNode:
         self.instance_list: List[LLMInstance] = []
         self.instance_map: Dict[str, LLMInstance] = {}
 
-        # 节点级等待队列与超时丢弃记录
+        # 节点级等待队列（软违约模式下无硬超时丢弃队列）
         self.waiting_queue = RequestQueue()
-        self.dropped_queue = RequestQueue()
 
         # 节点级运行统计
         self.completed_count: int = 0
         self.slo_met_count: int = 0
-        self.dropped_cutoff_count: int = 0
+        self.ttft_slo_met_count: int = 0
+        self.tpot_slo_met_count: int = 0
+        self.preemption_count: int = 0
         self.admission_fail_count: int = 0
         self.max_waiting_queue_length: int = 0
 
     def reset(self) -> None:
         """重置等待队列、所有下属实例及节点统计指标。"""
         self.waiting_queue.clear()
-        self.dropped_queue.clear()
         self.completed_count = 0
         self.slo_met_count = 0
-        self.dropped_cutoff_count = 0
+        self.ttft_slo_met_count = 0
+        self.tpot_slo_met_count = 0
+        self.preemption_count = 0
         self.admission_fail_count = 0
         self.max_waiting_queue_length = 0
         for inst in self.instance_list:
@@ -53,19 +55,43 @@ class EdgeNode:
     def get_instance_ids(self) -> List[str]:
         return [inst.instance_id for inst in self.instance_list]
 
-    # ------------------------ 实例推进与等待队列管理 ------------------------
-    def sync_all_instances(self, current_time: float) -> List[Request]:
-        """将本节点所有实例推进至 current_time，并汇总完成的请求。"""
+    # ------------------------ 实例推进、抢占回收与队列管理 ------------------------
+    def record_completed_requests(self, completed_reqs: List[Request]) -> None:
+        """汇总已完成请求的综合 SLO 与 TTFT / TPOT 分项达标统计。"""
+        for req in completed_reqs:
+            self.completed_count += 1
+            if req.is_ttft_slo_met():
+                self.ttft_slo_met_count += 1
+            if req.is_tpot_slo_met():
+                self.tpot_slo_met_count += 1
+            if req.is_slo_met():
+                self.slo_met_count += 1
+
+    def requeue_preempted_requests(
+        self, preempted_reqs: List[Request], current_time: float
+    ) -> None:
+        """将因物理 KV OOM 被实例踢出的请求回收至等待队列队首，等待重算恢复。"""
+        for req in preempted_reqs:
+            self.preemption_count += 1
+            req.set_current_node(self.node_id)
+            req.mark_enqueued(current_time)
+            self.waiting_queue.push_front(req)
+            if len(self.waiting_queue) > self.max_waiting_queue_length:
+                self.max_waiting_queue_length = len(self.waiting_queue)
+
+    def sync_all_instances(self, current_time: float) -> Tuple[List[Request], List[Request]]:
+        """将本节点所有实例推进至 current_time，汇总完成请求并自动回收 OOM 抢占请求。"""
         completed_all: List[Request] = []
+        preempted_all: List[Request] = []
         for inst in self.instance_list:
-            completed = inst.sync_to(current_time)
+            completed, preempted = inst.sync_to(current_time)
             if completed:
-                for req in completed:
-                    self.completed_count += 1
-                    if req.is_slo_met():
-                        self.slo_met_count += 1
+                self.record_completed_requests(completed)
                 completed_all.extend(completed)
-        return completed_all
+            if preempted:
+                self.requeue_preempted_requests(preempted, current_time)
+                preempted_all.extend(preempted)
+        return completed_all, preempted_all
 
     def enqueue_waiting(self, req: Request, current_time: float) -> None:
         """将确定由本节点处理的请求压入节点等待队列。"""
@@ -78,24 +104,12 @@ class EdgeNode:
     def remove_waiting_request(self, request_id: str) -> Optional[Request]:
         return self.waiting_queue.remove_by_id(request_id)
 
-    def purge_expired_waiting(self, current_time: float) -> List[Request]:
-        """清理等待队列中已超过最大容忍时限 cutoff_deadline 的请求。"""
-        expired_list: List[Request] = []
-        for req in self.waiting_queue.to_list():
-            if req.is_expired_cutoff(current_time):
-                self.waiting_queue.remove_by_id(req.request_id)
-                req.mark_dropped(current_time, reason="waiting_cutoff_expired")
-                self.dropped_queue.push(req)
-                self.dropped_cutoff_count += 1
-                expired_list.append(req)
-        return expired_list
-
     def record_admission_failure(self, req: Request) -> None:
         req.record_admission_failure()
         self.admission_fail_count += 1
 
     def get_earliest_completion_event(self, current_time: float) -> Optional[Tuple[float, LLMInstance]]:
-        """查找本节点所有实例中最早预计完成的实例及完成时刻。"""
+        """查找本节点所有实例中最早预计完成或触发 OOM 抢占的实例及时刻。"""
         earliest_time: Optional[float] = None
         earliest_inst: Optional[LLMInstance] = None
         for inst in self.instance_list:
@@ -111,7 +125,7 @@ class EdgeNode:
 
     # ------------------------ 节点负载与观测摘要 ------------------------
     def calculate_node_loads(self) -> Tuple[float, float]:
-        """计算节点整体 KV Cache 利用率与并发槽位利用率。"""
+        """计算节点整体物理 KV Cache 利用率与并发槽位利用率。"""
         total_kv = sum(inst.total_kv_bytes for inst in self.instance_list)
         used_kv = sum(inst.used_kv_bytes for inst in self.instance_list)
         total_slots = sum(inst.max_batch_size for inst in self.instance_list)
@@ -122,13 +136,14 @@ class EdgeNode:
         return kv_load, slot_load
 
     def get_node_state(self) -> Dict[str, float]:
-        """汇总节点级观测特征字典。"""
+        """汇总节点级观测特征字典（仅包含真实系统可采集指标）。"""
         kv_load, slot_load = self.calculate_node_loads()
         total_running = sum(len(inst.running_queue) for inst in self.instance_list)
         total_prefill = sum(
             1 for inst in self.instance_list for r in inst.running_queue if not r.is_prefill_done()
         )
         total_decode = total_running - total_prefill
+        completed_f = float(self.completed_count)
         return {
             "kv_load": kv_load,
             "slot_load": slot_load,
@@ -137,11 +152,14 @@ class EdgeNode:
             "running_len": float(total_running),
             "prefill_len": float(total_prefill),
             "decode_len": float(total_decode),
-            "slo_rate": (
-                self.slo_met_count / float(self.completed_count)
-                if self.completed_count > 0
-                else 1.0
+            "slo_rate": (self.slo_met_count / completed_f if self.completed_count > 0 else 1.0),
+            "ttft_slo_rate": (
+                self.ttft_slo_met_count / completed_f if self.completed_count > 0 else 1.0
             ),
+            "tpot_slo_rate": (
+                self.tpot_slo_met_count / completed_f if self.completed_count > 0 else 1.0
+            ),
+            "preemption_count": float(self.preemption_count),
         }
 
     def print_node_details(self) -> None:
@@ -149,7 +167,7 @@ class EdgeNode:
         print(f"\n==================== 边缘节点 [{self.node_id}] ({self.arrival_role}) ====================")
         print(
             f"  实例数={len(self.instance_list)} | 等待队列={len(self.waiting_queue)} | "
-            f"KV负载={kv_load * 100:.1f}% | 槽位负载={slot_load * 100:.1f}%"
+            f"物理KV负载={kv_load * 100:.1f}% | 槽位负载={slot_load * 100:.1f}% | 抢占={self.preemption_count}"
         )
         for inst in self.instance_list:
             inst.print_instance_details()

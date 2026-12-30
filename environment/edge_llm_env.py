@@ -1,4 +1,4 @@
-"""基于 PettingZoo AECEnv 的纯事件驱动多边缘 LLM 请求调度仿真环境。"""
+"""基于 PettingZoo AECEnv 的纯事件驱动多边缘 LLM 请求调度仿真环境（软违约 + 动态显存版）。"""
 import copy
 import functools
 import heapq
@@ -21,7 +21,7 @@ from environment.instance import LLMInstance
 from environment.request import Request
 
 
-# 离散事件类型常量（及同时间戳优先顺序：先释放完成，再处理抵达，最后新到达）
+# 离散事件类型常量（同时间戳优先级：先释放完成/处理抢占，再处理转发抵达，最后处理新到达）
 EVENT_REQUEST_ARRIVAL = "REQUEST_ARRIVAL"
 EVENT_TRANSFER_ARRIVAL = "TRANSFER_ARRIVAL"
 EVENT_INSTANCE_COMPLETION = "INSTANCE_COMPLETION"
@@ -32,12 +32,13 @@ EVENT_PRIORITY = {
 }
 
 
-# 回调类型别名（便于后续接入阶段二排序、阶段三混合动作 SAC 及反事实校验）
+# 回调类型别名（便于接入阶段二排序、阶段三混合动作 SAC 及反事实校验）
 QueueRankerFn = Callable[[EdgeNode, float], List[Request]]
 InstanceSelectorFn = Callable[[EdgeNode, Request, float], Tuple[str, float]]
 AdmissionValidatorFn = Callable[[LLMInstance, Request, float, float], Tuple[bool, str]]
 InstanceFeedbackFn = Callable[[Dict[str, Any]], None]
 RequestCompletedFn = Callable[[str, Request, float], None]
+RequestPreemptedFn = Callable[[str, Request, float], None]
 
 
 class EdgeLLMEnv(AECEnv):
@@ -46,19 +47,18 @@ class EdgeLLMEnv(AECEnv):
 
     核心特性：
     - 纯事件驱动推进（heapq 最小堆，内部时间单位为秒）；
-    - 节点间全联通且通信时延随机可复现，支持单跳 / 有限多跳 / 无限跳路由配置；
-    - 每节点维护独立等待队列，节点内多张 GPU 采用单卡单实例部署并各自维护运行队列；
-    - 等待队列调度循环执行直到队列为空或本轮剩余候选请求均无法接纳，校验失败时立即返回
-      失败奖励、将请求退回等待队列并顺延尝试排序中的下一条请求。
+    - 全面采用主流软违约（TTFT + TPOT 双达标）机制，无硬超时丢弃，所有请求均完整执行；
+    - 观测空间严格零真值泄露：仅暴露预测输出长度分布（mean/q50/q90/std）与解耦 TTFT 松弛量；
+    - 物理实例采用动态 KV Cache 记账与 vLLM 风格 OOM 抢占重算，真实反映预测低估代价。
     """
 
     metadata = {
-        "name": "edge_llm_scheduling_v0",
+        "name": "edge_llm_scheduling_v1_soft_slo",
         "render_modes": [],
         "is_parallelizable": False,
     }
 
-    REQ_FEAT_DIM = 5
+    REQ_FEAT_DIM = 8
     NODE_FEAT_DIM = 8
     INST_FEAT_DIM = 7
     TIME_EPS = 1e-9
@@ -75,13 +75,14 @@ class EdgeLLMEnv(AECEnv):
         admission_validator: Optional[AdmissionValidatorFn] = None,
         on_instance_feedback: Optional[InstanceFeedbackFn] = None,
         on_request_completed: Optional[RequestCompletedFn] = None,
+        on_request_preempted: Optional[RequestPreemptedFn] = None,
     ):
         super().__init__()
         self.config = conf if config is None else config
         self.seed_value = self.config.SEED if seed is None else seed
         self.rng = np.random.default_rng(self.seed_value)
 
-        # 1. 初始化或恢复基础物理环境（优先使用传入 env_source，否则按 old_env_path 加载旧环境或随机生成新环境）
+        # 1. 初始化或恢复基础物理环境
         if env_source is not None:
             self.env_source = env_source
         else:
@@ -123,7 +124,7 @@ class EdgeLLMEnv(AECEnv):
             agent: spaces.Discrete(self.action_dim) for agent in self.possible_agents
         }
 
-        # 观测维度：当前请求特征 + 本节点特征 + 本节点各实例特征 + 到全部节点的链路时延
+        # 观测维度：当前请求特征(8) + 本节点特征(8) + 本节点各实例特征(K*7) + 到全部节点链路时延(N)
         self.local_obs_dim: int = (
             self.REQ_FEAT_DIM
             + self.NODE_FEAT_DIM
@@ -160,6 +161,7 @@ class EdgeLLMEnv(AECEnv):
         self.admission_validator: Optional[AdmissionValidatorFn] = admission_validator
         self.on_instance_feedback: Optional[InstanceFeedbackFn] = on_instance_feedback
         self.on_request_completed: Optional[RequestCompletedFn] = on_request_completed
+        self.on_request_preempted: Optional[RequestPreemptedFn] = on_request_preempted
 
         # 4. 运行期状态容器（在 reset 中初始化）
         self.nodes: List[EdgeNode] = []
@@ -203,8 +205,9 @@ class EdgeLLMEnv(AECEnv):
         admission_validator: Optional[AdmissionValidatorFn] = None,
         on_instance_feedback: Optional[InstanceFeedbackFn] = None,
         on_request_completed: Optional[RequestCompletedFn] = None,
+        on_request_preempted: Optional[RequestPreemptedFn] = None,
     ) -> None:
-        """动态替换阶段二排序器、阶段三实例选择器、接纳校验器与反馈/完成回调。"""
+        """动态替换阶段二排序器、阶段三实例选择器、接纳校验器与反馈/完成/抢占回调。"""
         if queue_ranker is not None:
             self.queue_ranker = queue_ranker
         if instance_selector is not None:
@@ -215,6 +218,8 @@ class EdgeLLMEnv(AECEnv):
             self.on_instance_feedback = on_instance_feedback
         if on_request_completed is not None:
             self.on_request_completed = on_request_completed
+        if on_request_preempted is not None:
+            self.on_request_preempted = on_request_preempted
 
     def reset_node_schedulers(self) -> None:
         """恢复环境默认的 FCFS 队列排序与最空闲实例基线策略（清空自定义回调）。"""
@@ -223,18 +228,19 @@ class EdgeLLMEnv(AECEnv):
         self.admission_validator = None
         self.on_instance_feedback = None
         self.on_request_completed = None
+        self.on_request_preempted = None
 
     # ------------------------ 默认阶段二 / 阶段三占位策略 ------------------------
     @staticmethod
     def _default_queue_ranker(node: EdgeNode, current_time: float) -> List[Request]:
-        """默认等待队列排序：FCFS（后续可替换为净紧迫度排序）。"""
+        """默认等待队列排序：FCFS（后续阶段二可替换为净紧迫度排序）。"""
         _ = current_time
         return node.waiting_queue.to_list()
 
     def _default_instance_selector(
         self, node: EdgeNode, req: Request, current_time: float
     ) -> Tuple[str, float]:
-        """默认实例选择：优先选择可容纳且剩余 KV Cache 最充裕的实例，分配默认算力份额。"""
+        """默认实例选择：优先选择可容纳且剩余物理 KV Cache 最充裕的实例，分配默认算力份额。"""
         _ = current_time
         best_inst = node.instance_list[0]
         best_score = (-1, -1.0)
@@ -259,7 +265,7 @@ class EdgeLLMEnv(AECEnv):
         """根据配置 MAX_ROUTING_HOPS 判断请求是否仍允许跨节点转发。"""
         max_hops = getattr(self.config, "MAX_ROUTING_HOPS", 1)
         if max_hops is None or int(max_hops) < 0:
-            return True  # 无限跳模式
+            return True
         return req.routing_hop_count < int(max_hops)
 
     def get_action_mask(self, node_id: str, req: Optional[Request]) -> np.ndarray:
@@ -272,7 +278,7 @@ class EdgeLLMEnv(AECEnv):
             mask[:] = 1
         return mask
 
-    # ------------------------ 离散事件堆管理 ------------------------
+    # ------------------------ 离散事件堆与回调管理 ------------------------
     def _push_event(self, event_time: float, event_type: str, payload: Dict[str, Any]) -> None:
         self._event_seq += 1
         priority = EVENT_PRIORITY.get(event_type, 9)
@@ -281,7 +287,7 @@ class EdgeLLMEnv(AECEnv):
         )
 
     def _schedule_instance_completion(self, inst: LLMInstance) -> None:
-        """预测实例下一次最早完成时刻，并向事件堆投递带版本戳的完成事件。"""
+        """预测实例下一次最早完成或 OOM 抢占时刻，并投递带版本戳的离散事件。"""
         next_done = inst.predict_next_completion_time(self.current_time)
         if next_done is None:
             return
@@ -296,7 +302,7 @@ class EdgeLLMEnv(AECEnv):
         )
 
     def _record_outcome_event(self, node_id: str, req: Request) -> None:
-        """记录请求的终局事实（完成或丢弃），供上层节点间路由器按需消费且不与下层回调冲突。"""
+        """记录请求的软违约终局事实，供上层节点间路由器结算奖励（仅在请求完成后产出）。"""
         self.pending_outcome_events.append(
             {
                 "request_id": req.request_id,
@@ -304,16 +310,24 @@ class EdgeLLMEnv(AECEnv):
                 "status": req.status,
                 "time": float(self.current_time),
                 "turnaround_time_s": req.get_turnaround_time(),
-                "slo_time_s": float(req.slo_time_s),
+                "ttft_s": req.get_ttft(),
+                "tpot_s": req.get_tpot(),
+                "ttft_slo_s": float(req.ttft_slo_s),
+                "tpot_slo_s": float(req.tpot_slo_s),
+                "effective_e2e_slo_s": float(req.get_effective_e2e_slo_s()),
+                "ttft_slo_met": req.is_ttft_slo_met(),
+                "tpot_slo_met": req.is_tpot_slo_met(),
                 "slo_met": req.is_slo_met(),
-                "drop_reason": req.drop_reason,
+                "ttft_overage": float(req.get_ttft_overage_ratio()),
+                "tpot_overage": float(req.get_tpot_overage_ratio()),
+                "preemption_count": int(req.preemption_count),
                 "routing_hop_count": int(req.routing_hop_count),
                 "cumulative_transfer_latency_s": float(req.cumulative_transfer_latency_s),
             }
         )
 
     def pop_outcome_events(self) -> List[Dict[str, Any]]:
-        """弹出并返回自上次调用以来产生的所有请求终局事件（完成/丢弃）。"""
+        """弹出并返回自上次调用以来产生的所有请求完成终局事件。"""
         if not self.pending_outcome_events:
             return []
         events = self.pending_outcome_events
@@ -321,7 +335,6 @@ class EdgeLLMEnv(AECEnv):
         return events
 
     def _notify_completed_requests(self, node_id: str, completed_reqs: List[Request]) -> None:
-        """记录完成终局事件，并向外部节点内调度器通知已完成请求。"""
         if not completed_reqs:
             return
         for done_req in completed_reqs:
@@ -329,13 +342,35 @@ class EdgeLLMEnv(AECEnv):
             if self.on_request_completed is not None:
                 self.on_request_completed(node_id, done_req, self.current_time)
 
+    def _notify_preempted_requests(self, node_id: str, preempted_reqs: List[Request]) -> None:
+        if not preempted_reqs or self.on_request_preempted is None:
+            return
+        for p_req in preempted_reqs:
+            self.on_request_preempted(node_id, p_req, self.current_time)
+
+    def _sync_single_instance(self, node: EdgeNode, inst: LLMInstance) -> Tuple[List[Request], List[Request]]:
+        """推进单个实例至 current_time，同步更新节点统计、回收抢占请求并通知回调。"""
+        completed, preempted = inst.sync_to(self.current_time)
+        if completed:
+            node.record_completed_requests(completed)
+            self._notify_completed_requests(node.node_id, completed)
+        if preempted:
+            node.requeue_preempted_requests(preempted, self.current_time)
+            self._notify_preempted_requests(node.node_id, preempted)
+        if completed or preempted:
+            self._schedule_instance_completion(inst)
+        return completed, preempted
+
     def _sync_all_nodes_to_current_time(self, trigger_dispatch: bool = True) -> List[str]:
-        """将所有节点的实例状态同步到 current_time，并在释放资源后按需触发等待队列调度。"""
+        """将所有节点的实例状态同步到 current_time，并在释放显存/发生抢占后按需触发调度。"""
         affected_nodes: List[str] = []
         for node in self.nodes:
-            completed = node.sync_all_instances(self.current_time)
+            completed, preempted = node.sync_all_instances(self.current_time)
             if completed:
                 self._notify_completed_requests(node.node_id, completed)
+            if preempted:
+                self._notify_preempted_requests(node.node_id, preempted)
+            if completed or preempted:
                 affected_nodes.append(node.node_id)
                 for inst in node.instance_list:
                     self._schedule_instance_completion(inst)
@@ -350,22 +385,15 @@ class EdgeLLMEnv(AECEnv):
     ) -> Tuple[bool, float, Dict[str, Any]]:
         """
         对阶段三给出的 (instance_id, alpha) 执行校验与接纳：
-        - 校验通过：移出等待队列、接纳进实例运行队列并刷新完成事件；
+        - 校验通过：移出等待队列、接纳进实例运行队列并刷新完成/抢占事件；
         - 校验失败：记录失败次数、生成即时失败奖励、请求保留在等待队列中。
         """
         inst = node.get_instance(instance_id)
-        completed = inst.sync_to(self.current_time)
-        if completed:
-            for done_req in completed:
-                node.completed_count += 1
-                if done_req.is_slo_met():
-                    node.slo_met_count += 1
-            self._notify_completed_requests(node.node_id, completed)
-            self._schedule_instance_completion(inst)
+        self._sync_single_instance(node, inst)
 
-        # 1. 基础硬件资源校验（槽位与峰值 KV Cache）
+        # 1. 基于预测值的基础硬件资源校验（槽位 + 物理输入底线 + 分位数峰值准入）
         can_fit, reason = inst.can_fit_resources(req)
-        # 2. 可选扩展校验钩子（预留给下一步阶段三在途影响反事实校验）
+        # 2. 可选扩展校验钩子（预留给阶段三在途影响反事实校验）
         if can_fit and self.admission_validator is not None:
             can_fit, reason = self.admission_validator(inst, req, alpha, self.current_time)
 
@@ -390,9 +418,17 @@ class EdgeLLMEnv(AECEnv):
 
         # 校验通过：移出等待队列并正式接纳
         node.remove_waiting_request(req.request_id)
-        admitted, admit_reason, _ = inst.admit_request(req, alpha, self.current_time)
+        admitted, admit_reason, completed, preempted = inst.admit_request(
+            req, alpha, self.current_time
+        )
+        if completed:
+            node.record_completed_requests(completed)
+            self._notify_completed_requests(node.node_id, completed)
+        if preempted:
+            node.requeue_preempted_requests(preempted, self.current_time)
+            self._notify_preempted_requests(node.node_id, preempted)
+
         if not admitted:
-            # 理论兜底：若接纳异常则放回等待队列
             node.waiting_queue.push(req)
             node.record_admission_failure(req)
             self.total_admission_failures += 1
@@ -431,18 +467,18 @@ class EdgeLLMEnv(AECEnv):
     def dispatch_node_waiting_queue(self, node_id: str) -> int:
         """
         持续调度指定节点的等待队列，直到队列为空或本轮剩余候选请求全部无法接纳：
-        - 按阶段二排序逐条送交阶段三决策；
-        - 若某条请求校验失败，立即返回失败奖励，将其退回等待队列，并顺延尝试下一条候选请求。
+        - 软违约模式下不丢弃任何等待请求；
+        - 若某条请求校验失败，立即返回失败奖励、保留在等待队列并顺延尝试下一条候选请求。
         """
         node = self.node_map[node_id]
-        completed = node.sync_all_instances(self.current_time)
+        completed, preempted = node.sync_all_instances(self.current_time)
         if completed:
             self._notify_completed_requests(node_id, completed)
+        if preempted:
+            self._notify_preempted_requests(node_id, preempted)
+        if completed or preempted:
             for inst in node.instance_list:
                 self._schedule_instance_completion(inst)
-        expired_reqs = node.purge_expired_waiting(self.current_time)
-        for dropped_req in expired_reqs:
-            self._record_outcome_event(node_id, dropped_req)
 
         admitted_count = 0
         failed_in_round: Set[str] = set()
@@ -471,7 +507,7 @@ class EdgeLLMEnv(AECEnv):
         seed: Optional[int] = None,
         options: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """重置物理副本、清空事件堆并生成新回合请求流，推进到首个路由决策事件。"""
+        """重置物理副本、清空事件堆并生成新回合双字段请求流，推进到首个路由决策事件。"""
         if options and "episode_idx" in options:
             self.episode_idx = int(options["episode_idx"])
         elif self.has_reset:
@@ -485,10 +521,14 @@ class EdgeLLMEnv(AECEnv):
             episode_seed = int(self.seed_value)
         self.rng = np.random.default_rng(episode_seed)
 
-        # 深拷贝干净物理节点与拓扑图
+        # 深拷贝干净物理节点与拓扑图，并同步当前 config 的动态 KV 准入策略
         self.nodes = copy.deepcopy(self.base_nodes)
+        kv_q = getattr(self.config, "KV_ADMISSION_QUANTILE", "q90")
+        kv_ratio = getattr(self.config, "KV_OVERCOMMIT_RATIO", 1.0)
         for node in self.nodes:
             node.reset()
+            for inst in node.instance_list:
+                inst.configure_kv_policy(kv_admission_quantile=kv_q, kv_overcommit_ratio=kv_ratio)
         self.node_map = {node.node_id: node for node in self.nodes}
         self.graph = copy.deepcopy(self.base_graph)
 
@@ -514,16 +554,22 @@ class EdgeLLMEnv(AECEnv):
         }
 
         # 生成本回合请求流并压入外部到达事件
+        trace_path = getattr(
+            self.config,
+            "TRACE_PATH",
+            getattr(self.config, "SHAREGPT_TRACE_PATH", self.config.TRACE_D_PATH),
+        )
         self.requests = generate_requests(
             num_requests=self.config.NUM_REQUESTS,
             lambda_rate=self.config.LAMBDA_RATE,
-            trace_path=self.config.TRACE_D_PATH,
+            trace_path=trace_path,
             node_ids=self.edge_node_ids,
             arrival_mode=self.config.NODE_ARRIVAL_MODE,
             arrival_role_by_id=self.config.NODE_ARRIVAL_ROLE_BY_ID,
             arrival_role_weights=self.config.NODE_ARRIVAL_ROLE_WEIGHTS,
             rng=self.rng,
             episode_prefix=f"ep{self.episode_idx}",
+            config=self.config,
         )
         self.request_map = {req.request_id: req for req in self.requests}
         for req in self.requests:
@@ -537,7 +583,7 @@ class EdgeLLMEnv(AECEnv):
         self._advance_until_next_decision()
 
     def _advance_until_next_decision(self) -> None:
-        """纯事件驱动推进：自动处理完成与单跳抵达事件，直到遇到下一个需要路由决策的请求。"""
+        """纯事件驱动推进：自动处理完成/抢占与单跳抵达事件，直到遇到下一个需要路由决策的请求。"""
         while self.event_queue:
             event_time, _, _, event_type, payload = heapq.heappop(self.event_queue)
             self.current_time = max(self.current_time, float(event_time))
@@ -546,18 +592,12 @@ class EdgeLLMEnv(AECEnv):
                 node_id = payload["node_id"]
                 inst_id = payload["instance_id"]
                 version = payload["version"]
-                inst = self.node_map[node_id].get_instance(inst_id)
+                node = self.node_map[node_id]
+                inst = node.get_instance(inst_id)
                 if version != inst.schedule_version:
                     continue  # 过期预测事件，直接忽略
 
-                completed = inst.sync_to(self.current_time)
-                node = self.node_map[node_id]
-                for done_req in completed:
-                    node.completed_count += 1
-                    if done_req.is_slo_met():
-                        node.slo_met_count += 1
-                self._notify_completed_requests(node_id, completed)
-                self._schedule_instance_completion(inst)
+                self._sync_single_instance(node, inst)
                 self.dispatch_node_waiting_queue(node_id)
                 continue
 
@@ -565,12 +605,6 @@ class EdgeLLMEnv(AECEnv):
                 req = self.request_map[payload["request_id"]]
                 node_id = payload["node_id"]
                 node = self.node_map[node_id]
-                if req.is_expired_cutoff(self.current_time):
-                    req.mark_dropped(self.current_time, reason="transit_cutoff_expired")
-                    node.dropped_queue.push(req)
-                    node.dropped_cutoff_count += 1
-                    self._record_outcome_event(node_id, req)
-                    continue
 
                 if not self.can_forward_request(req):
                     # 达到跳数上限（含单跳模式）：直接入等待队列并触发阶段二+三调度
@@ -594,23 +628,12 @@ class EdgeLLMEnv(AECEnv):
                 self._refresh_infos()
                 return
 
-        # 事件队列已耗尽：收尾清理所有节点等待队列并结束回合
+        # 事件队列已耗尽：执行收尾同步并置全体终止
         self._finalize_episode()
 
     def _finalize_episode(self) -> None:
-        """回合收尾：推进残余状态，标记无法再被接纳的残留等待请求并置全体终止。"""
+        """回合收尾：同步残余状态并置全体智能体终止（无硬超时丢弃）。"""
         self._sync_all_nodes_to_current_time(trigger_dispatch=False)
-        for node in self.nodes:
-            expired_reqs = node.purge_expired_waiting(self.current_time)
-            for dropped_req in expired_reqs:
-                self._record_outcome_event(node.node_id, dropped_req)
-            for req in node.waiting_queue.to_list():
-                node.waiting_queue.remove_by_id(req.request_id)
-                req.mark_dropped(self.current_time, reason="unschedulable_at_episode_end")
-                node.dropped_queue.push(req)
-                node.dropped_cutoff_count += 1
-                self._record_outcome_event(node.node_id, req)
-
         self.current_request = None
         for agent in self.agents:
             self.terminations[agent] = True
@@ -654,12 +677,10 @@ class EdgeLLMEnv(AECEnv):
         self.routing_matrix[agent][target_node_id] += 1
 
         if target_node_id == agent:
-            # 留在本地节点：入等待队列并立即循环触发阶段二+三调度
             node = self.node_map[agent]
             node.enqueue_waiting(req, self.current_time)
             self.dispatch_node_waiting_queue(agent)
         else:
-            # 跨节点转发：按全联通图边权时延投递 TRANSFER_ARRIVAL 事件
             latency_s = self.get_edge_latency(agent, target_node_id)
             req.record_routing_hop(target_node_id, latency_s)
             self._push_event(
@@ -671,20 +692,29 @@ class EdgeLLMEnv(AECEnv):
         self._accumulate_rewards()
         self._advance_until_next_decision()
 
-    # ------------------------ 观测与全局状态构造 ------------------------
+    # ------------------------ 零真值泄露的观测与全局状态构造 ------------------------
     def _encode_request_features(self, req: Optional[Request]) -> np.ndarray:
+        """
+        8 维请求观测特征（严格不接触 true_output_length）：
+        [input_len, pred_mean, pred_q50, pred_q90, pred_std, signed_ttft_slack, waited, hops]
+        """
         if req is None:
             return np.zeros(self.REQ_FEAT_DIM, dtype=np.float32)
         tok_scale = float(self.config.TOKEN_LENGTH_SCALE)
         t_scale = float(self.config.TIME_HORIZON_SCALE_S)
-        rem_slo = max(req.slo_deadline - self.current_time, 0.0)
-        rem_cutoff = max(req.cutoff_deadline - self.current_time, 0.0)
+        signed_ttft_slack = float(
+            np.clip((req.ttft_slo_deadline - self.current_time) / t_scale, -2.0, 2.0)
+        )
+        waited_norm = min(max(self.current_time - req.arrive_time, 0.0) / t_scale, 5.0)
         return np.array(
             [
                 req.input_length / tok_scale,
-                req.output_length / tok_scale,
-                rem_slo / t_scale,
-                rem_cutoff / t_scale,
+                req.pred_mean / tok_scale,
+                req.pred_quantiles["q50"] / tok_scale,
+                req.pred_quantiles["q90"] / tok_scale,
+                req.pred_std / tok_scale,
+                signed_ttft_slack,
+                waited_norm,
                 float(req.routing_hop_count),
             ],
             dtype=np.float32,
@@ -750,7 +780,7 @@ class EdgeLLMEnv(AECEnv):
         }
 
     def state(self) -> np.ndarray:
-        """返回用于 CTDE Critic 的全局状态向量。"""
+        """返回用于 CTDE Critic 的全局状态向量（同样零真值泄露）。"""
         parts = [self._encode_request_features(self.current_request)]
         for node in self.nodes:
             parts.append(self._encode_node_features(node))
@@ -769,7 +799,7 @@ class EdgeLLMEnv(AECEnv):
                 "action_mask": self.get_action_mask(agent, req),
             }
 
-    # ------------------------ 便捷整回合运行与统计汇总 ------------------------
+    # ------------------------ 便捷整回合运行与软违约统计汇总 ------------------------
     def run_episode(
         self,
         router_policy: Optional[Callable[["EdgeLLMEnv", str, Dict[str, np.ndarray]], int]] = None,
@@ -793,33 +823,52 @@ class EdgeLLMEnv(AECEnv):
         return self.get_episode_metrics()
 
     def get_episode_metrics(self) -> Dict[str, Any]:
-        """汇总本回合全部关键性能与调度统计指标。"""
+        """汇总本回合全部关键软 SLO、Goodput、尾延迟与 OOM 抢占统计指标。"""
         total_reqs = len(self.requests)
         completed = [r for r in self.requests if r.status == Request.STATUS_COMPLETED]
-        dropped = [r for r in self.requests if r.status == Request.STATUS_DROPPED_CUTOFF]
         slo_met = [r for r in completed if r.is_slo_met()]
+        ttft_met = [r for r in completed if r.is_ttft_slo_met()]
+        tpot_met = [r for r in completed if r.is_tpot_slo_met()]
 
-        turnaround_times = [r.get_turnaround_time() for r in completed if r.get_turnaround_time() is not None]
+        turnaround_times = [
+            r.get_turnaround_time() for r in completed if r.get_turnaround_time() is not None
+        ]
         waiting_times = [r.get_waiting_time() for r in completed if r.get_waiting_time() is not None]
         ttfts = [r.get_ttft() for r in completed if r.get_ttft() is not None]
+        tpots = [r.get_tpot() for r in completed if r.get_tpot() is not None]
         hops = [r.routing_hop_count for r in self.requests]
+
+        total_preemptions = sum(r.preemption_count for r in self.requests)
+        preempted_reqs = sum(1 for r in self.requests if r.preemption_count > 0)
+        sim_duration = max(float(self.current_time), 1e-6)
 
         return {
             "episode_idx": self.episode_idx,
             "sim_end_time_s": self.current_time,
             "total_requests": total_reqs,
             "completed_requests": len(completed),
-            "dropped_requests": len(dropped),
             "completion_rate": len(completed) / float(total_reqs) if total_reqs > 0 else 0.0,
             "slo_satisfaction_rate": len(slo_met) / float(total_reqs) if total_reqs > 0 else 0.0,
+            "ttft_slo_rate": len(ttft_met) / float(total_reqs) if total_reqs > 0 else 0.0,
+            "tpot_slo_rate": len(tpot_met) / float(total_reqs) if total_reqs > 0 else 0.0,
+            "goodput_rps": len(slo_met) / sim_duration,
             "avg_completion_time_s": float(np.mean(turnaround_times)) if turnaround_times else 0.0,
             "avg_waiting_time_s": float(np.mean(waiting_times)) if waiting_times else 0.0,
             "avg_ttft_s": float(np.mean(ttfts)) if ttfts else 0.0,
+            "p95_ttft_s": float(np.percentile(ttfts, 95)) if ttfts else 0.0,
+            "p99_ttft_s": float(np.percentile(ttfts, 99)) if ttfts else 0.0,
+            "avg_tpot_s": float(np.mean(tpots)) if tpots else 0.0,
+            "p95_tpot_s": float(np.percentile(tpots, 95)) if tpots else 0.0,
+            "p99_tpot_s": float(np.percentile(tpots, 99)) if tpots else 0.0,
             "avg_routing_hops": float(np.mean(hops)) if hops else 0.0,
             "total_admission_failures": self.total_admission_failures,
+            "total_preemptions": int(total_preemptions),
+            "preempted_request_rate": (
+                preempted_reqs / float(total_reqs) if total_reqs > 0 else 0.0
+            ),
             "routing_matrix": copy.deepcopy(self.routing_matrix),
             "per_node_completed": {n.node_id: n.completed_count for n in self.nodes},
-            "per_node_dropped": {n.node_id: n.dropped_cutoff_count for n in self.nodes},
+            "per_node_preemptions": {n.node_id: n.preemption_count for n in self.nodes},
         }
 
     def render(self) -> None:
