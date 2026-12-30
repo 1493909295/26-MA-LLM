@@ -85,7 +85,7 @@ TTFT_SLO_BASE_S = 2.0  # 首 Token 响应时限基础项（秒）；设 PER_TOKE
 TTFT_SLO_PER_TOKEN_S = 0.001  # 首 Token 响应时限随输入长度放宽的斜率（秒/token）。
 TPOT_SLO_S = 0.06  # 每生成 Token 平均时延上限（秒/token，0.06s 对应约 16.7 tok/s）。
 
-KV_ADMISSION_QUANTILE = "q90"  # 入批基础 KV 准入使用的预测上界：可选 q95 / q90 / q75 / q50 / mean / none。
+KV_ADMISSION_QUANTILE = "none"  # 入批基础 KV 准入模式：none 对齐原生 vLLM（仅查槽位与物理输入显存）；可选 q95 / q90 / q75 / q50 / mean。
 KV_OVERCOMMIT_RATIO = 1.0  # 预测显存准入允许的超卖比例（1.0 表示不主动超卖，>1.0 允许适度超卖）。
 PREEMPTION_MODE = "recompute"  # 物理显存溢出时的抢占策略（当前采用 vLLM 默认重算模式 recompute）。
 
@@ -167,7 +167,7 @@ SAC_PREEMPTION_PENALTY = 1.5  # 请求在实例上遭遇单次 OOM 抢占重算�
 
 
 # ============================= 节点间路由底层配对配置 =============================
-EDGE_ROUTER_NODE_SCHEDULER = "greedy_eq"  # 路由层训练/评估时搭配的节点内调度器：可选 greedy_eq / sac / default。
+EDGE_ROUTER_NODE_SCHEDULER = "vllm_native"  # 路由层训练/评估时搭配的节点内执行器：可选 vllm_native / greedy_eq / sac / default。
 EDGE_ROUTER_GREEDY_EQ_MODE = "dynamic"  # 当选用 greedy_eq 时的实例服务能力模式：dynamic（动态均摊）或 static（静态峰值）。
 EDGE_ROUTER_NODE_SAC_CKPT = None  # 当选用 sac 时加载的冻结节点内模型权重路径（相对项目根目录或绝对路径）。
 

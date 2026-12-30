@@ -23,6 +23,7 @@ from edge_router.masac.masac_router import MASACRouter
 from environment import EdgeLLMEnv
 from node_scheduler.greedy_eq import GreedyEqScheduler
 from node_scheduler.sac import SACNodeScheduler, resolve_device
+from node_scheduler.vllm_native import VLLMNativeScheduler
 
 
 def _resolve_project_path(raw_path: Optional[str]) -> Optional[str]:
@@ -47,10 +48,15 @@ def _build_masac_config(overrides: Optional[Dict[str, Any]] = None) -> SimpleNam
 
 def attach_node_scheduler(env: EdgeLLMEnv, cfg: SimpleNamespace, device: torch.device) -> str:
     """
-    依据配置文件中的 EDGE_ROUTER_NODE_SCHEDULER 参数，为环境挂载对应的底层节点内调度器。
-    支持：greedy_eq / sac（冻结加载预训练权重） / default（环境自带最空闲卡基线）。
+    依据配置文件中的 EDGE_ROUTER_NODE_SCHEDULER 参数，为环境挂载对应的底层节点内执行器。
+    支持：vllm_native / greedy_eq / sac（冻结加载预训练权重） / default（环境自带最空闲卡基线）。
     """
-    name = str(getattr(cfg, "EDGE_ROUTER_NODE_SCHEDULER", "greedy_eq")).strip().lower()
+    name = str(getattr(cfg, "EDGE_ROUTER_NODE_SCHEDULER", "vllm_native")).strip().lower()
+    if name == "vllm_native":
+        sched = VLLMNativeScheduler()
+        sched.bind_to_env(env)
+        return "vLLM-Native(Least-Loaded)"
+
     if name == "greedy_eq":
         mode = str(getattr(cfg, "EDGE_ROUTER_GREEDY_EQ_MODE", "dynamic"))
         sched = GreedyEqScheduler(capacity_mode=mode)
@@ -75,7 +81,7 @@ def attach_node_scheduler(env: EdgeLLMEnv, cfg: SimpleNamespace, device: torch.d
         return "Default(Least-KV)"
 
     raise ValueError(
-        f"不支持的 EDGE_ROUTER_NODE_SCHEDULER={name}，可选 'greedy_eq' / 'sac' / 'default'。"
+        f"不支持的 EDGE_ROUTER_NODE_SCHEDULER={name}，可选 'vllm_native' / 'greedy_eq' / 'sac' / 'default'。"
     )
 
 
@@ -400,8 +406,8 @@ def main() -> None:
         "--node-scheduler",
         type=str,
         default=None,
-        choices=("greedy_eq", "sac", "default"),
-        help="覆盖 config.py 中的底层节点内调度器类型",
+        choices=("vllm_native", "greedy_eq", "sac", "default"),
+        help="覆盖 config.py 中的底层节点内执行器类型",
     )
     parser.add_argument("--node-ckpt", type=str, default=None, help="当底层为 sac 时的预训练权重路径")
     parser.add_argument(
