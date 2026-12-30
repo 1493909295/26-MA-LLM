@@ -100,30 +100,34 @@ def evaluate_greedy_eq(
         records.append(metrics)
 
     summary = {
-        "completion_rate": float(np.mean([r["completion_rate"] for r in records])),
         "slo_satisfaction_rate": float(np.mean([r["slo_satisfaction_rate"] for r in records])),
+        "ttft_slo_rate": float(np.mean([r["ttft_slo_rate"] for r in records])),
+        "tpot_slo_rate": float(np.mean([r["tpot_slo_rate"] for r in records])),
+        "goodput_rps": float(np.mean([r["goodput_rps"] for r in records])),
         "avg_completion_time_s": float(np.mean([r["avg_completion_time_s"] for r in records])),
         "avg_waiting_time_s": float(np.mean([r["avg_waiting_time_s"] for r in records])),
         "avg_ttft_s": float(np.mean([r["avg_ttft_s"] for r in records])),
+        "p95_ttft_s": float(np.mean([r["p95_ttft_s"] for r in records])),
+        "avg_tpot_s": float(np.mean([r["avg_tpot_s"] for r in records])),
+        "avg_preemptions": float(np.mean([r["total_preemptions"] for r in records])),
         "avg_admission_failures": float(np.mean([r["total_admission_failures"] for r in records])),
     }
 
-    print("=" * 78)
+    print("=" * 84)
     print(f"  GreedyEq ({capacity_mode}) 评估结果 | {episodes} 回合均值")
-    print("-" * 78)
+    print("-" * 84)
     print(f"  物理环境   : {cfg.OLD_ENV_PATH or '内存新生成'}")
     print(
         f"  负载配置   : mode={arrival_mode} | λ={cfg.LAMBDA_RATE:.2f} req/s | "
         f"每回合 {cfg.NUM_REQUESTS} 请求 | seed_base={eval_seed_base}"
     )
     print(
-        f"  核心指标   : 完成率={summary['completion_rate'] * 100:5.1f}% | "
-        f"SLO={summary['slo_satisfaction_rate'] * 100:5.1f}% | "
-        f"均时延={summary['avg_completion_time_s']:5.2f}s | "
-        f"均等待={summary['avg_waiting_time_s']:5.2f}s | "
-        f"均失败={summary['avg_admission_failures']:.1f}"
+        f"  核心指标   : SLO={summary['slo_satisfaction_rate'] * 100:5.1f}% "
+        f"(TTFT={summary['ttft_slo_rate'] * 100:4.1f}% TPOT={summary['tpot_slo_rate'] * 100:4.1f}%) | "
+        f"GP={summary['goodput_rps']:4.1f}/s | P95_TTFT={summary['p95_ttft_s']:5.2f}s | "
+        f"均TPOT={summary['avg_tpot_s'] * 1000:4.1f}ms | 均抢占={summary['avg_preemptions']:.1f}"
     )
-    print("=" * 78)
+    print("=" * 84)
     return summary
 
 

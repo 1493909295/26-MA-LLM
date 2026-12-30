@@ -16,7 +16,7 @@ from node_scheduler.sac.sac_agent import (
 )
 
 
-CONTEXT_FEAT_DIM = 11
+CONTEXT_FEAT_DIM = 14
 INST_FEAT_DIM = 8
 
 
@@ -29,9 +29,10 @@ def encode_node_state(
     config=None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    将节点内待调度请求与所有实例状态编码为固定维度数组：
-    - context (11 维): 请求长度/剩余时限/已等时长/失败次数 + 节点队列/负载/近期到达强度；
-    - inst_feats (max_instances x 8): 每张卡的 KV/槽位利用率、Prefill/Decode 比例、硬件能力与当前可容纳标记；
+    将节点内待调度请求与所有实例状态编码为固定维度数组（严格零真值泄露）：
+    - context (14 维): 输入长度 + 预测分布(mean/q50/q90/std) + 有符号 TTFT 松弛量 + 已等时长 +
+      失败/抢占次数 + 节点队列/物理KV负载/槽位负载/SLO率/近期到达强度；
+    - inst_feats (max_instances x 8): 每张卡的物理KV/槽位利用率、Prefill/Decode 比例、硬件能力与当前可容纳标记；
     - inst_mask (max_instances,): 有效实例掩码（1 表示存在该实例槽位，0 表示填充位）。
     """
     cfg = conf if config is None else config
@@ -42,22 +43,31 @@ def encode_node_state(
     node_st = node.get_node_state()
     if req is not None:
         in_norm = min(req.input_length / tok_scale, 10.0)
-        out_norm = min(req.output_length / tok_scale, 4.0)
-        rem_slo = max(req.slo_deadline - current_time, 0.0) / time_scale
-        rem_cutoff = max(req.cutoff_deadline - current_time, 0.0) / time_scale
-        waited = max(current_time - req.arrive_time, 0.0) / time_scale
+        pred_mean_norm = min(req.pred_mean / tok_scale, 4.0)
+        pred_q50_norm = min(req.pred_quantiles["q50"] / tok_scale, 4.0)
+        pred_q90_norm = min(req.pred_quantiles["q90"] / tok_scale, 4.0)
+        pred_std_norm = min(req.pred_std / tok_scale, 4.0)
+        signed_ttft_slack = float(
+            np.clip((req.ttft_slo_deadline - current_time) / time_scale, -2.0, 2.0)
+        )
+        waited = min(max(current_time - req.arrive_time, 0.0) / time_scale, 5.0)
         fail_norm = min(req.admission_fail_count / 5.0, 2.0)
+        preempt_norm = min(req.preemption_count / 3.0, 2.0)
     else:
-        in_norm = out_norm = rem_slo = rem_cutoff = waited = fail_norm = 0.0
+        in_norm = pred_mean_norm = pred_q50_norm = pred_q90_norm = pred_std_norm = 0.0
+        signed_ttft_slack = waited = fail_norm = preempt_norm = 0.0
 
     context = np.array(
         [
             in_norm,
-            out_norm,
-            rem_slo,
-            rem_cutoff,
+            pred_mean_norm,
+            pred_q50_norm,
+            pred_q90_norm,
+            pred_std_norm,
+            signed_ttft_slack,
             waited,
             fail_norm,
+            preempt_norm,
             min(node_st["waiting_len"] / q_scale, 5.0),
             node_st["kv_load"],
             node_st["slot_load"],
@@ -93,18 +103,36 @@ def encode_node_state(
 
 
 def compute_completion_reward(req: Request, config=None) -> float:
-    """请求完成时的终局奖励：完成基础收益 - 归一化时延代价 - SLO 违约惩罚。"""
+    """
+    请求完成时的软违约平滑终局奖励（注：OOM 抢占惩罚在抢占发生时已即时结算，此处不重复扣除）：
+    基础完成收益 - 归一化端到端耗时 - TTFT/TPOT 连续超标代价 - TTFT/TPOT 门槛惩罚。
+    """
     cfg = conf if config is None else config
     turnaround = req.get_turnaround_time()
     if turnaround is None:
-        return -float(cfg.SAC_DROP_PENALTY)
+        return -float(getattr(cfg, "SAC_PREEMPTION_PENALTY", 1.5))
 
-    slo_budget = max(req.slo_time_s, 1e-3)
-    latency_ratio = min(turnaround / slo_budget, 3.0)
-    reward = float(cfg.SAC_COMPLETION_REWARD) - float(cfg.SAC_LATENCY_COST_WEIGHT) * latency_ratio
-    if not req.is_slo_met():
-        reward -= float(cfg.SAC_SLO_VIOLATION_PENALTY)
+    e2e_slo = max(req.get_effective_e2e_slo_s(), 1e-3)
+    e2e_ratio = min(turnaround / e2e_slo, 4.0)
+    over_ttft = min(req.get_ttft_overage_ratio(), 3.0)
+    over_tpot = min(req.get_tpot_overage_ratio(), 3.0)
+
+    reward = (
+        float(cfg.SAC_COMPLETION_REWARD)
+        - float(cfg.SAC_LATENCY_COST_WEIGHT) * e2e_ratio
+        - float(cfg.SAC_SLO_OVERAGE_WEIGHT) * (over_ttft + over_tpot)
+    )
+    if not req.is_ttft_slo_met():
+        reward -= float(cfg.SAC_TTFT_VIOLATION_PENALTY)
+    if not req.is_tpot_slo_met():
+        reward -= float(cfg.SAC_TPOT_VIOLATION_PENALTY)
     return float(reward)
+
+
+def compute_preemption_reward(config=None) -> float:
+    """请求在实例运行期间遭遇 OOM 抢占重算时的即时惩罚。"""
+    cfg = conf if config is None else config
+    return -float(cfg.SAC_PREEMPTION_PENALTY)
 
 
 def compute_failure_reward(config=None) -> float:
@@ -329,23 +357,60 @@ class SACNodeScheduler:
             done=False,
         )
 
+    def on_request_preempted(self, node_id: str, req: Request, current_time: float) -> None:
+        """OOM 抢占回调：为引发抢占的那次入批决策即时结算负惩罚，避免后续重新入批覆盖记录。"""
+        if not self.training:
+            return
+        decision = self._pending_transitions.pop(req.request_id, None)
+        if decision is None:
+            return
+
+        reward = compute_preemption_reward(self.config)
+        self.episode_rewards.append(reward)
+
+        node = self._env.node_map[node_id] if self._env is not None else None
+        if node is not None:
+            next_req = node.waiting_queue.peek()
+            arrival_rate = len(self._node_arrival_times.get(node_id, ())) / max(
+                float(self.config.SAC_LOCAL_ARRIVAL_WINDOW_S), 1.0
+            )
+            n_ctx, n_inst, n_mask = encode_node_state(
+                node, next_req, current_time, self.max_instances, arrival_rate, self.config
+            )
+        else:
+            n_ctx, n_inst, n_mask = decision["ctx"], decision["inst_feats"], decision["inst_mask"]
+
+        self.buffer.push(
+            ctx=decision["ctx"],
+            inst=decision["inst_feats"],
+            mask=decision["inst_mask"],
+            action_inst=decision["inst_idx"],
+            action_alpha=decision["alpha"],
+            reward=reward,
+            next_ctx=n_ctx,
+            next_inst=n_inst,
+            next_mask=n_mask,
+            done=False,
+        )
+        self._maybe_train()
+
     def on_episode_end(self) -> Dict[str, float]:
         """回合收尾：刷空暂存经验，处理未闭合记录并执行回合末集中 GPU 更新。"""
         if not self.training:
             self.reset_episode_state()
             return dict(self.episode_update_metrics)
 
-        # 理论上所有已入批请求都会在事件耗尽前完成；此处兜底清理防止残留
+        # 软违约无硬丢弃模式下，理论上全部已入批请求都会完成；此处仅作兜底清理
         for decision in self._pending_transitions.values():
-            drop_r = -float(self.config.SAC_DROP_PENALTY)
-            self.episode_rewards.append(drop_r)
+            fallback_r = -float(getattr(self.config, "SAC_PREEMPTION_PENALTY", 1.5))
+            self.episode_rewards.append(fallback_r)
             self.buffer.push(
                 ctx=decision["ctx"],
                 inst=decision["inst_feats"],
                 mask=decision["inst_mask"],
                 action_inst=decision["inst_idx"],
                 action_alpha=decision["alpha"],
-                reward=drop_r,
+                reward=fallback_r,
                 next_ctx=decision["ctx"],
                 next_inst=decision["inst_feats"],
                 next_mask=decision["inst_mask"],
@@ -382,6 +447,7 @@ class SACNodeScheduler:
             admission_validator=admission_validator,
             on_instance_feedback=self.on_admission_feedback,
             on_request_completed=self.on_request_completed,
+            on_request_preempted=self.on_request_preempted,
         )
 
     def save(self, path: str, extra_meta: Optional[Dict[str, Any]] = None) -> None:

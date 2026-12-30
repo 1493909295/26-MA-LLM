@@ -103,10 +103,16 @@ def evaluate_policy(
         records.append(metrics)
 
     return {
-        "completion_rate": float(np.mean([r["completion_rate"] for r in records])),
         "slo_satisfaction_rate": float(np.mean([r["slo_satisfaction_rate"] for r in records])),
+        "ttft_slo_rate": float(np.mean([r["ttft_slo_rate"] for r in records])),
+        "tpot_slo_rate": float(np.mean([r["tpot_slo_rate"] for r in records])),
+        "goodput_rps": float(np.mean([r["goodput_rps"] for r in records])),
+        "avg_ttft_s": float(np.mean([r["avg_ttft_s"] for r in records])),
+        "p95_ttft_s": float(np.mean([r["p95_ttft_s"] for r in records])),
+        "avg_tpot_s": float(np.mean([r["avg_tpot_s"] for r in records])),
         "avg_completion_time_s": float(np.mean([r["avg_completion_time_s"] for r in records])),
         "avg_waiting_time_s": float(np.mean([r["avg_waiting_time_s"] for r in records])),
+        "avg_preemptions": float(np.mean([r["total_preemptions"] for r in records])),
         "avg_admission_failures": float(np.mean([r["total_admission_failures"] for r in records])),
     }
 
@@ -209,10 +215,16 @@ def train_sac(
     csv_path = run_dir / "train_metrics.csv"
     csv_fields = [
         "episode",
-        "completion_rate",
         "slo_satisfaction_rate",
+        "ttft_slo_rate",
+        "tpot_slo_rate",
+        "goodput_rps",
+        "avg_ttft_s",
+        "p95_ttft_s",
+        "avg_tpot_s",
         "avg_completion_time_s",
         "avg_waiting_time_s",
+        "total_preemptions",
         "admission_failures",
         "mean_reward",
         "critic_loss",
@@ -246,10 +258,16 @@ def train_sac(
 
             row = {
                 "episode": ep,
-                "completion_rate": round(ep_metrics["completion_rate"], 6),
                 "slo_satisfaction_rate": round(ep_metrics["slo_satisfaction_rate"], 6),
+                "ttft_slo_rate": round(ep_metrics["ttft_slo_rate"], 6),
+                "tpot_slo_rate": round(ep_metrics["tpot_slo_rate"], 6),
+                "goodput_rps": round(ep_metrics["goodput_rps"], 4),
+                "avg_ttft_s": round(ep_metrics["avg_ttft_s"], 6),
+                "p95_ttft_s": round(ep_metrics["p95_ttft_s"], 6),
+                "avg_tpot_s": round(ep_metrics["avg_tpot_s"], 6),
                 "avg_completion_time_s": round(ep_metrics["avg_completion_time_s"], 6),
                 "avg_waiting_time_s": round(ep_metrics["avg_waiting_time_s"], 6),
+                "total_preemptions": int(ep_metrics["total_preemptions"]),
                 "admission_failures": int(ep_metrics["total_admission_failures"]),
                 "mean_reward": round(sac_stats.get("mean_reward", 0.0), 6),
                 "critic_loss": round(sac_stats.get("critic_loss", 0.0), 6),
@@ -264,7 +282,7 @@ def train_sac(
             writer.writerow(row)
             csv_file.flush()
 
-            # 以平均奖励与 SLO 满意率综合选优保存 best.pt（跳过纯随机 warmup 前期）
+            # 以软 SLO 达标率与平均奖励综合选优保存 best.pt（跳过纯随机 warmup 前期）
             score = ep_metrics["slo_satisfaction_rate"] * 2.0 + sac_stats.get("mean_reward", 0.0)
             is_best = False
             if scheduler.total_decision_steps >= int(cfg.SAC_WARMUP_STEPS) and score > best_score:
@@ -282,11 +300,11 @@ def train_sac(
                 best_tag = " *BEST*" if is_best else ""
                 print(
                     f"[Ep {ep:03d}/{total_eps:03d}] "
-                    f"完成={ep_metrics['completion_rate'] * 100:5.1f}% | "
-                    f"SLO={ep_metrics['slo_satisfaction_rate'] * 100:5.1f}% | "
-                    f"时延={ep_metrics['avg_completion_time_s']:5.2f}s | "
+                    f"SLO={ep_metrics['slo_satisfaction_rate'] * 100:5.1f}% "
+                    f"(TTFT={ep_metrics['ttft_slo_rate'] * 100:4.1f}% TPOT={ep_metrics['tpot_slo_rate'] * 100:4.1f}%) | "
+                    f"GP={ep_metrics['goodput_rps']:4.1f}/s | "
+                    f"抢占={row['total_preemptions']:3d} | "
                     f"奖励={row['mean_reward']:+6.3f} | "
-                    f"失败={row['admission_failures']:3d} | "
                     f"Q_L={row['critic_loss']:.4f} Pi_L={row['actor_loss']:+.3f} | "
                     f"Buf={row['buffer_size']:6d} | "
                     f"{ep_dt:.2f}s (ETA {_format_eta(eta)}){best_tag}"
@@ -321,16 +339,16 @@ def train_sac(
     print(f"  训练完成！冻结评估对比 ({eval_eps} 回合，同种子同物理环境)")
     print("-" * 84)
     print(
-        f"  Hybrid-SAC (best) : 完成率={sac_eval['completion_rate'] * 100:5.1f}% | "
-        f"SLO={sac_eval['slo_satisfaction_rate'] * 100:5.1f}% | "
-        f"均时延={sac_eval['avg_completion_time_s']:5.2f}s | "
-        f"均失败={sac_eval['avg_admission_failures']:.1f}"
+        f"  Hybrid-SAC (best) : SLO={sac_eval['slo_satisfaction_rate'] * 100:5.1f}% "
+        f"(TTFT={sac_eval['ttft_slo_rate'] * 100:4.1f}% TPOT={sac_eval['tpot_slo_rate'] * 100:4.1f}%) | "
+        f"GP={sac_eval['goodput_rps']:4.1f}/s | P95_TTFT={sac_eval['p95_ttft_s']:5.2f}s | "
+        f"均TPOT={sac_eval['avg_tpot_s'] * 1000:4.1f}ms | 均抢占={sac_eval['avg_preemptions']:.1f}"
     )
     print(
-        f"  默认基线 (最空闲卡): 完成率={base_eval['completion_rate'] * 100:5.1f}% | "
-        f"SLO={base_eval['slo_satisfaction_rate'] * 100:5.1f}% | "
-        f"均时延={base_eval['avg_completion_time_s']:5.2f}s | "
-        f"均失败={base_eval['avg_admission_failures']:.1f}"
+        f"  默认基线 (最空闲卡): SLO={base_eval['slo_satisfaction_rate'] * 100:5.1f}% "
+        f"(TTFT={base_eval['ttft_slo_rate'] * 100:4.1f}% TPOT={base_eval['tpot_slo_rate'] * 100:4.1f}%) | "
+        f"GP={base_eval['goodput_rps']:4.1f}/s | P95_TTFT={base_eval['p95_ttft_s']:5.2f}s | "
+        f"均TPOT={base_eval['avg_tpot_s'] * 1000:4.1f}ms | 均抢占={base_eval['avg_preemptions']:.1f}"
     )
     print(f"  模型与日志已保存  : {run_dir}")
     print("=" * 84)

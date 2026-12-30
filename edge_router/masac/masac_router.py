@@ -14,22 +14,35 @@ def compute_routing_reward(
     outcome_event: Dict[str, Any], hop_record: Dict[str, Any], config=None
 ) -> float:
     """
-    计算单跳跨边缘路由动作的综合奖励：
-    - 终局服务质量项（沿该请求整条转发链回填）：完成收益 - 归一化时延代价 - SLO 违约惩罚（或超时丢弃重罚）；
+    计算单跳跨边缘路由动作的综合软违约奖励：
+    - 终局服务质量项（沿该请求整条转发链回填）：基础完成收益 - 归一化端到端耗时 -
+      TTFT/TPOT 连续超标代价 - TTFT/TPOT 软违约门槛惩罚 - 全程 OOM 抢占惩罚；
     - 本跳转发开销项：若选择转发至其他节点，额外扣除基础转发成本、传输时延惩罚及多跳递增惩罚。
     """
     cfg = conf if config is None else config
-    status = outcome_event["status"]
+    status = outcome_event.get("status")
 
     if status == Request.STATUS_COMPLETED:
-        turnaround = float(outcome_event["turnaround_time_s"] or 0.0)
-        slo_budget = max(float(outcome_event["slo_time_s"]), 1e-3)
-        latency_ratio = min(turnaround / slo_budget, 3.0)
-        reward = float(cfg.MASAC_COMPLETION_REWARD) - float(cfg.MASAC_LATENCY_COST_WEIGHT) * latency_ratio
-        if not outcome_event["slo_met"]:
-            reward -= float(cfg.MASAC_SLO_VIOLATION_PENALTY)
+        turnaround = float(outcome_event.get("turnaround_time_s") or 0.0)
+        e2e_slo = max(float(outcome_event.get("effective_e2e_slo_s") or 1.0), 1e-3)
+        e2e_ratio = min(turnaround / e2e_slo, 4.0)
+        over_ttft = min(float(outcome_event.get("ttft_overage") or 0.0), 3.0)
+        over_tpot = min(float(outcome_event.get("tpot_overage") or 0.0), 3.0)
+        preempt_cnt = int(outcome_event.get("preemption_count") or 0)
+
+        reward = (
+            float(cfg.MASAC_COMPLETION_REWARD)
+            - float(cfg.MASAC_LATENCY_COST_WEIGHT) * e2e_ratio
+            - float(cfg.MASAC_SLO_OVERAGE_WEIGHT) * (over_ttft + over_tpot)
+        )
+        if not outcome_event.get("ttft_slo_met", True):
+            reward -= float(cfg.MASAC_TTFT_VIOLATION_PENALTY)
+        if not outcome_event.get("tpot_slo_met", True):
+            reward -= float(cfg.MASAC_TPOT_VIOLATION_PENALTY)
+        if preempt_cnt > 0:
+            reward -= float(cfg.MASAC_PREEMPTION_PENALTY) * float(preempt_cnt)
     else:
-        reward = -float(cfg.MASAC_DROP_PENALTY)
+        reward = -float(cfg.MASAC_TTFT_VIOLATION_PENALTY + cfg.MASAC_TPOT_VIOLATION_PENALTY)
 
     # 叠加本跳跨节点转发开销（留本地时为 0）
     if hop_record["is_forward"]:
@@ -151,8 +164,8 @@ class PendingRouteTracker:
 
     def finalize_episode(self) -> float:
         """回合结束时闭合各智能体最后一步（done=True）并清理未闭合请求记录。"""
-        # 1. 兜底处理未收到终局事件的残余请求（按丢弃结算）
-        fallback_ev = {"status": Request.STATUS_DROPPED_CUTOFF}
+        # 1. 兜底处理未收到终局事件的残余请求（软违约无丢弃模式下理论上为空）
+        fallback_ev = {"status": "UNFINISHED"}
         for req_id in list(self._hops_by_request.keys()):
             for rec in self._hops_by_request.pop(req_id):
                 reward = compute_routing_reward(fallback_ev, rec, self.config)

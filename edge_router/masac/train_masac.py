@@ -117,10 +117,16 @@ def evaluate_router_policy(
         for src in env.edge_node_ids
     }
     return {
-        "completion_rate": float(np.mean([r["completion_rate"] for r in records])),
         "slo_satisfaction_rate": float(np.mean([r["slo_satisfaction_rate"] for r in records])),
+        "ttft_slo_rate": float(np.mean([r["ttft_slo_rate"] for r in records])),
+        "tpot_slo_rate": float(np.mean([r["tpot_slo_rate"] for r in records])),
+        "goodput_rps": float(np.mean([r["goodput_rps"] for r in records])),
+        "avg_ttft_s": float(np.mean([r["avg_ttft_s"] for r in records])),
+        "p95_ttft_s": float(np.mean([r["p95_ttft_s"] for r in records])),
+        "avg_tpot_s": float(np.mean([r["avg_tpot_s"] for r in records])),
         "avg_completion_time_s": float(np.mean([r["avg_completion_time_s"] for r in records])),
         "avg_waiting_time_s": float(np.mean([r["avg_waiting_time_s"] for r in records])),
+        "avg_preemptions": float(np.mean([r["total_preemptions"] for r in records])),
         "avg_routing_hops": float(np.mean([r["avg_routing_hops"] for r in records])),
         "avg_routing_matrix": avg_matrix,
     }
@@ -128,7 +134,7 @@ def evaluate_router_policy(
 
 def _print_routing_matrix(matrix: Dict[str, Dict[str, float]], node_ids: List[str]) -> None:
     col_w = 9
-    header = "  " + f"{'源\\目标':<8}" + "".join(f"{nid:>{col_w}}" for nid in node_ids)
+    header = "  " + f"{'源/目标':<8}" + "".join(f"{nid:>{col_w}}" for nid in node_ids)
     print(header)
     print("  " + "-" * (len(header) - 2))
     for src in node_ids:
@@ -237,10 +243,16 @@ def train_masac(
     csv_path = run_dir / "train_metrics.csv"
     csv_fields = [
         "episode",
-        "completion_rate",
         "slo_satisfaction_rate",
+        "ttft_slo_rate",
+        "tpot_slo_rate",
+        "goodput_rps",
+        "avg_ttft_s",
+        "p95_ttft_s",
+        "avg_tpot_s",
         "avg_completion_time_s",
         "avg_waiting_time_s",
+        "total_preemptions",
         "avg_routing_hops",
         "mean_routing_reward",
         "critic_loss",
@@ -270,10 +282,16 @@ def train_masac(
 
             row = {
                 "episode": ep,
-                "completion_rate": round(ep_m["completion_rate"], 6),
                 "slo_satisfaction_rate": round(ep_m["slo_satisfaction_rate"], 6),
+                "ttft_slo_rate": round(ep_m["ttft_slo_rate"], 6),
+                "tpot_slo_rate": round(ep_m["tpot_slo_rate"], 6),
+                "goodput_rps": round(ep_m["goodput_rps"], 4),
+                "avg_ttft_s": round(ep_m["avg_ttft_s"], 6),
+                "p95_ttft_s": round(ep_m["p95_ttft_s"], 6),
+                "avg_tpot_s": round(ep_m["avg_tpot_s"], 6),
                 "avg_completion_time_s": round(ep_m["avg_completion_time_s"], 6),
                 "avg_waiting_time_s": round(ep_m["avg_waiting_time_s"], 6),
+                "total_preemptions": int(ep_m["total_preemptions"]),
                 "avg_routing_hops": round(ep_m["avg_routing_hops"], 4),
                 "mean_routing_reward": round(ep_m["mean_routing_reward"], 6),
                 "critic_loss": round(ep_m["critic_loss"], 6),
@@ -286,11 +304,7 @@ def train_masac(
             writer.writerow(row)
             csv_file.flush()
 
-            score = (
-                ep_m["completion_rate"] * 2.0
-                + ep_m["slo_satisfaction_rate"] * 2.0
-                + ep_m["mean_routing_reward"]
-            )
+            score = ep_m["slo_satisfaction_rate"] * 2.5 + ep_m["mean_routing_reward"]
             is_best = False
             if router.total_decision_steps >= int(cfg.MASAC_WARMUP_STEPS) and score > best_score:
                 best_score = score
@@ -306,9 +320,9 @@ def train_masac(
                 best_tag = " *BEST*" if is_best else ""
                 print(
                     f"[Ep {ep:03d}/{total_eps:03d}] "
-                    f"完成={ep_m['completion_rate'] * 100:5.1f}% | "
-                    f"SLO={ep_m['slo_satisfaction_rate'] * 100:5.1f}% | "
-                    f"时延={ep_m['avg_completion_time_s']:5.2f}s | "
+                    f"SLO={ep_m['slo_satisfaction_rate'] * 100:5.1f}% "
+                    f"(TTFT={ep_m['ttft_slo_rate'] * 100:4.1f}% TPOT={ep_m['tpot_slo_rate'] * 100:4.1f}%) | "
+                    f"GP={ep_m['goodput_rps']:4.1f}/s | 抢占={row['total_preemptions']:3d} | "
                     f"跳={ep_m['avg_routing_hops']:.2f} | "
                     f"奖={row['mean_routing_reward']:+6.3f} | "
                     f"Q_L={row['critic_loss']:.4f} Pi_L={row['actor_loss']:+.3f} | "
@@ -365,11 +379,11 @@ def train_masac(
         ("随机路由 (基线) ", random_eval),
     ):
         print(
-            f"  {label}: 完成率={res['completion_rate'] * 100:5.1f}% | "
-            f"SLO={res['slo_satisfaction_rate'] * 100:5.1f}% | "
-            f"均时延={res['avg_completion_time_s']:5.2f}s | "
-            f"均等待={res['avg_waiting_time_s']:5.2f}s | "
-            f"均跳数={res['avg_routing_hops']:.2f}"
+            f"  {label}: SLO={res['slo_satisfaction_rate'] * 100:5.1f}% "
+            f"(TTFT={res['ttft_slo_rate'] * 100:4.1f}% TPOT={res['tpot_slo_rate'] * 100:4.1f}%) | "
+            f"GP={res['goodput_rps']:4.1f}/s | P95_TTFT={res['p95_ttft_s']:5.2f}s | "
+            f"均TPOT={res['avg_tpot_s'] * 1000:4.1f}ms | 均抢占={res['avg_preemptions']:.1f} | "
+            f"均跳={res['avg_routing_hops']:.2f}"
         )
     print("\n  [MASAC 平均路由决策矩阵（行=源节点，列=目标节点）]")
     _print_routing_matrix(masac_eval["avg_routing_matrix"], env.edge_node_ids)
