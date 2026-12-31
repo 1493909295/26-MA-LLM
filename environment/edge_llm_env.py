@@ -336,6 +336,7 @@ class EdgeLLMEnv(AECEnv):
                 "turnaround_time_s": req.get_turnaround_time(),
                 "ttft_s": req.get_ttft(),
                 "tpot_s": req.get_tpot(),
+                "e2e_tpot_s": req.get_e2e_tpot(),
                 "ttft_slo_s": float(req.ttft_slo_s),
                 "tpot_slo_s": float(req.tpot_slo_s),
                 "effective_e2e_slo_s": float(req.get_effective_e2e_slo_s()),
@@ -738,9 +739,9 @@ class EdgeLLMEnv(AECEnv):
         return np.array(
             [
                 req.input_length / tok_scale,
-                req.pred_mean / tok_scale,
-                req.pred_quantiles["q50"] / tok_scale,
-                req.pred_quantiles["q90"] / tok_scale,
+                req.get_remaining_pred_mean() / tok_scale,
+                req.get_remaining_pred_quantile("q50") / tok_scale,
+                req.get_remaining_pred_quantile("q90") / tok_scale,
                 req.pred_std / tok_scale,
                 signed_ttft_slack,
                 waited_norm,
@@ -866,8 +867,11 @@ class EdgeLLMEnv(AECEnv):
             r.get_turnaround_time() for r in completed if r.get_turnaround_time() is not None
         ]
         waiting_times = [r.get_waiting_time() for r in completed if r.get_waiting_time() is not None]
+        requeue_wait_times = [r.get_requeue_waiting_time() for r in completed]
+        recompute_prefill_times = [r.get_recompute_prefill_time() for r in completed]
         ttfts = [r.get_ttft() for r in completed if r.get_ttft() is not None]
         tpots = [r.get_tpot() for r in completed if r.get_tpot() is not None]
+        e2e_tpots = [r.get_e2e_tpot() for r in completed if r.get_e2e_tpot() is not None]
         hops = [r.routing_hop_count for r in self.requests]
 
         total_preemptions = sum(r.preemption_count for r in self.requests)
@@ -886,12 +890,19 @@ class EdgeLLMEnv(AECEnv):
             "goodput_rps": len(slo_met) / sim_duration,
             "avg_completion_time_s": float(np.mean(turnaround_times)) if turnaround_times else 0.0,
             "avg_waiting_time_s": float(np.mean(waiting_times)) if waiting_times else 0.0,
+            "avg_requeue_waiting_time_s": (
+                float(np.mean(requeue_wait_times)) if requeue_wait_times else 0.0
+            ),
+            "avg_recompute_prefill_time_s": (
+                float(np.mean(recompute_prefill_times)) if recompute_prefill_times else 0.0
+            ),
             "avg_ttft_s": float(np.mean(ttfts)) if ttfts else 0.0,
             "p95_ttft_s": float(np.percentile(ttfts, 95)) if ttfts else 0.0,
             "p99_ttft_s": float(np.percentile(ttfts, 99)) if ttfts else 0.0,
             "avg_tpot_s": float(np.mean(tpots)) if tpots else 0.0,
             "p95_tpot_s": float(np.percentile(tpots, 95)) if tpots else 0.0,
             "p99_tpot_s": float(np.percentile(tpots, 99)) if tpots else 0.0,
+            "avg_e2e_tpot_s": float(np.mean(e2e_tpots)) if e2e_tpots else 0.0,
             "avg_routing_hops": float(np.mean(hops)) if hops else 0.0,
             "total_admission_failures": self.total_admission_failures,
             "total_preemptions": int(total_preemptions),

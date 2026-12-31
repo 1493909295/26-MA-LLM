@@ -43,9 +43,9 @@ def encode_node_state(
     node_st = node.get_node_state()
     if req is not None:
         in_norm = min(req.input_length / tok_scale, 10.0)
-        pred_mean_norm = min(req.pred_mean / tok_scale, 4.0)
-        pred_q50_norm = min(req.pred_quantiles["q50"] / tok_scale, 4.0)
-        pred_q90_norm = min(req.pred_quantiles["q90"] / tok_scale, 4.0)
+        pred_mean_norm = min(req.get_remaining_pred_mean() / tok_scale, 4.0)
+        pred_q50_norm = min(req.get_remaining_pred_quantile("q50") / tok_scale, 4.0)
+        pred_q90_norm = min(req.get_remaining_pred_quantile("q90") / tok_scale, 4.0)
         pred_std_norm = min(req.pred_std / tok_scale, 4.0)
         signed_ttft_slack = float(
             np.clip((req.ttft_slo_deadline - current_time) / time_scale, -2.0, 2.0)

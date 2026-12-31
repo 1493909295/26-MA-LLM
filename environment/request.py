@@ -84,6 +84,7 @@ class Request:
         self.ttft_slo_deadline: float = self.ttft_slo_s
         self.enqueue_time: Optional[float] = None
         self.start_time: Optional[float] = None
+        self.last_start_time: Optional[float] = None
         self.first_token_time: Optional[float] = None
         self.finish_time: Optional[float] = None
 
@@ -91,11 +92,21 @@ class Request:
         self.status: str = self.STATUS_CREATED
         self.prefilled_tokens: int = 0
         self.decoded_tokens: int = 0
+        self.generated_output_tokens: int = 0  # 已折叠并入 input_length 的历史累计输出 token 数（纯可观测进度）
         self.compute_weight: float = 0.0
         self.admission_fail_count: int = 0
         self.preemption_count: int = 0
         self.last_preempt_time: Optional[float] = None
         self.recompute_tokens_wasted: int = 0
+
+        # 抢占后二次排队与重算 Prefill 耗时精确拆分（用于全生命周期等待统计与纯净解码 TPOT）
+        self.pre_ft_requeue_wait_s: float = 0.0
+        self.post_ft_requeue_wait_s: float = 0.0
+        self.post_ft_recompute_prefill_s: float = 0.0
+        self.post_ft_recompute_emitted_tokens: int = 0
+        self._awaiting_resume: bool = False
+        self._preempted_after_first_token: bool = False
+        self._in_post_ft_recompute_prefill: bool = False
 
     @property
     def origin_node_id(self) -> Optional[str]:
@@ -138,19 +149,42 @@ class Request:
         self.status = self.STATUS_WAITING
 
     def mark_started(self, current_time: float, instance_id: str) -> None:
+        now = float(current_time)
         if self.start_time is None:
-            self.start_time = float(current_time)
+            self.start_time = now
+        elif self._awaiting_resume and self.last_preempt_time is not None:
+            requeue_wait = max(now - self.last_preempt_time, 0.0)
+            if self._preempted_after_first_token:
+                self.post_ft_requeue_wait_s += requeue_wait
+                self._in_post_ft_recompute_prefill = not self.is_prefill_done()
+            else:
+                self.pre_ft_requeue_wait_s += requeue_wait
+            self._awaiting_resume = False
+
+        self.last_start_time = now
         self.assigned_instance_id = str(instance_id)
         self.status = self.STATUS_RUNNING
 
     def mark_first_token(self, current_time: float) -> None:
+        now = float(current_time)
         if self.first_token_time is None:
-            self.first_token_time = float(current_time)
+            self.first_token_time = now
+        elif self._in_post_ft_recompute_prefill:
+            if self.last_start_time is not None:
+                self.post_ft_recompute_prefill_s += max(now - self.last_start_time, 0.0)
+            self.post_ft_recompute_emitted_tokens += 1
+            self._in_post_ft_recompute_prefill = False
 
     def mark_finished(self, current_time: float) -> None:
-        self.finish_time = float(current_time)
+        now = float(current_time)
+        self.finish_time = now
         if self.first_token_time is None:
-            self.first_token_time = self.finish_time
+            self.first_token_time = now
+        elif self._in_post_ft_recompute_prefill:
+            if self.last_start_time is not None:
+                self.post_ft_recompute_prefill_s += max(now - self.last_start_time, 0.0)
+            self.post_ft_recompute_emitted_tokens += 1
+            self._in_post_ft_recompute_prefill = False
         self.status = self.STATUS_COMPLETED
 
     def record_admission_failure(self) -> None:
@@ -160,17 +194,31 @@ class Request:
     def prepare_for_recompute(self, current_time: float) -> int:
         """
         vLLM 风格 OOM 抢占重算状态回滚：
-        - 释放全部已占 KV Cache，将本轮已生成的 decoded_tokens 折叠并入下一次输入前缀；
+        - 释放全部已占 KV Cache；
+        - 若本轮已完成 Prefill（已产出 1 + decoded_tokens 个输出 token），将其全部折叠并入下一次输入前缀，
+          确保恢复后重算 Prefill 直接产出下一枚新 token，总输出数严格等于 true_output_length；
+        - 若在首字后重算 Prefill 中途再次被抢占，先结算已消耗的重算 Prefill 时长，保证时间严格守恒；
         - 保留首次出字时刻 first_token_time 与初始到达时刻，重新等待调度执行。
         """
+        now = float(current_time)
         wasted_tokens = self.prefilled_tokens + self.decoded_tokens
-        self.preemption_count += 1
-        self.last_preempt_time = float(current_time)
-        self.recompute_tokens_wasted += wasted_tokens
 
-        if self.decoded_tokens > 0:
-            self.input_length += self.decoded_tokens
-            self.total_decode_steps = max(self.total_decode_steps - self.decoded_tokens, 0)
+        # 若在首字后重算 Prefill 中途再次被抢占，先刷新已耗重算时长（未完工不增加产出计数）
+        if self._in_post_ft_recompute_prefill and self.last_start_time is not None:
+            self.post_ft_recompute_prefill_s += max(now - self.last_start_time, 0.0)
+            self._in_post_ft_recompute_prefill = False
+
+        self.preemption_count += 1
+        self.last_preempt_time = now
+        self.recompute_tokens_wasted += wasted_tokens
+        self._awaiting_resume = True
+        self._preempted_after_first_token = self.first_token_time is not None
+
+        if self.is_prefill_done():
+            produced_in_run = 1 + self.decoded_tokens
+            self.generated_output_tokens += produced_in_run
+            self.input_length += produced_in_run
+            self.total_decode_steps = max(self.total_decode_steps - produced_in_run, 0)
 
         self.prefilled_tokens = 0
         self.decoded_tokens = 0
@@ -193,8 +241,13 @@ class Request:
         return self.is_prefill_done() and self.remaining_decode_steps() == 0
 
     # ------------------------ 物理 KV 与预测 KV 查询 ------------------------
+    def get_emitted_output_tokens(self) -> int:
+        """返回截至当前已实际向用户产出的可观测输出 token 总数（严格零真值泄露）。"""
+        current_run_emitted = (1 + self.decoded_tokens) if self.is_prefill_done() else 0
+        return self.generated_output_tokens + current_run_emitted
+
     def get_predicted_output_length(self, bound_key: str = "q90") -> float:
-        """供调度与准入控制读取的预测输出长度标量（绝不接触真实输出长度）。"""
+        """供调度与准入控制读取的原始总预测输出长度标量（绝不接触真实输出长度）。"""
         key = str(bound_key).strip().lower()
         if key == "none":
             return 0.0
@@ -203,6 +256,17 @@ class Request:
         if key in self.pred_quantiles:
             return self.pred_quantiles[key]
         return self.pred_mean
+
+    def get_remaining_pred_mean(self) -> float:
+        """扣减已真实产出输出 token 后的剩余预测输出均值（消除抢占重算后的双重计数）。"""
+        return max(self.pred_mean - float(self.get_emitted_output_tokens()), 0.0)
+
+    def get_remaining_pred_quantile(self, bound_key: str = "q90") -> float:
+        """扣减已真实产出输出 token 后的剩余预测输出分位数（消除抢占重算后的双重计数）。"""
+        return max(
+            self.get_predicted_output_length(bound_key) - float(self.get_emitted_output_tokens()),
+            0.0,
+        )
 
     def get_physical_kv_bytes(self, kv_bytes_per_token: float) -> float:
         """当前实际已分配并占用的物理 KV Cache 字节数：kappa * (prefilled + decoded)。"""
@@ -228,10 +292,29 @@ class Request:
         return float(kv_bytes_per_token) * est_total_tokens
 
     # ------------------------ 解耦软 SLO 与时延指标查询 ------------------------
-    def get_waiting_time(self) -> Optional[float]:
+    def get_initial_waiting_time(self) -> Optional[float]:
+        """首次入批前的等待时长（含初始跨节点转发时延）。"""
         if self.start_time is None:
             return None
         return self.start_time - self.arrive_time
+
+    def get_requeue_waiting_time(self) -> float:
+        """因 OOM 抢占回队经历的全部二次排队总时长（首字前 + 首字后）。"""
+        return self.pre_ft_requeue_wait_s + self.post_ft_requeue_wait_s
+
+    def get_recompute_prefill_time(self) -> float:
+        """首字产出后因 OOM 抢占重算 Prefill 消耗的总时长。"""
+        return self.post_ft_recompute_prefill_s
+
+    def get_waiting_time(self) -> Optional[float]:
+        """全生命周期累计等待时长：首次排队等待 + 全部抢占后二次排队等待。"""
+        if self.start_time is None:
+            return None
+        return (
+            (self.start_time - self.arrive_time)
+            + self.pre_ft_requeue_wait_s
+            + self.post_ft_requeue_wait_s
+        )
 
     def get_turnaround_time(self) -> Optional[float]:
         if self.finish_time is None:
@@ -243,8 +326,8 @@ class Request:
             return None
         return self.first_token_time - self.arrive_time
 
-    def get_tpot(self) -> Optional[float]:
-        """计算平均每生成 token 耗时 TPOT（秒/token）；仅输出 1 个 token 时记为 0.0。"""
+    def get_e2e_tpot(self) -> Optional[float]:
+        """用户端感知 TPOT（含抢占二次排队与重算停顿）：(finish - first_token) / (L_out - 1)。"""
         if self.finish_time is None or self.first_token_time is None:
             return None
         if self.true_output_length <= 1:
@@ -252,6 +335,27 @@ class Request:
         return max(self.finish_time - self.first_token_time, 0.0) / float(
             self.true_output_length - 1
         )
+
+    def get_tpot(self) -> Optional[float]:
+        """
+        纯净解码单步时延 TPOT（秒/token）：
+        从 finish_time - first_token_time 中精确剔除首字后二次排队与重算 Prefill 耗时，
+        并除以实际执行的纯 Decode 步数，避免排队与重算污染解码速率指标。
+        """
+        if self.finish_time is None or self.first_token_time is None:
+            return None
+        pure_decode_steps = max(
+            (self.true_output_length - 1) - self.post_ft_recompute_emitted_tokens, 0
+        )
+        if pure_decode_steps <= 0:
+            return 0.0
+        pure_decode_time = max(
+            (self.finish_time - self.first_token_time)
+            - self.post_ft_requeue_wait_s
+            - self.post_ft_recompute_prefill_s,
+            0.0,
+        )
+        return pure_decode_time / float(pure_decode_steps)
 
     def is_ttft_slo_met(self) -> Optional[bool]:
         ttft = self.get_ttft()
