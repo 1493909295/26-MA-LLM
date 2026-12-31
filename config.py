@@ -26,37 +26,52 @@ SIMULATION_TIME_UNIT = "s"  # 内部仿真统一时间单位：秒（加载毫�
 
 
 # ============================= GPU 静态硬件规格 =============================
-GPU_SPECS = {  # 仿真支持的异构单卡硬件规格表（供实例部署与物理推进查询）。
-    "A100_80GB_SXM": {  # NVIDIA A100 80GB SXM 单卡规格。
-        "vram_gb": 80.0,  # 标称显存容量（GB）。
-        "peak_flops_bf16": 312e12,  # BF16 稠密峰值算力（FLOP/s，312 TFLOPS）。
-        "mem_bandwidth_bps": 2039e9,  # 标称显存带宽（Byte/s，2039 GB/s）。
+# 默认 vLLM 物理显存扣减与防抖动水位线参数（可被 GPU_SPECS 中单卡字段覆写）
+GPU_MEMORY_UTILIZATION = 0.85  # 显存安全利用率上限（对齐 vLLM gpu_memory_utilization）。
+RUNTIME_OVERHEAD_GB = 3.5  # CUDA 上下文、PyTorch 分配器、前向激活值工作区与 CUDA Graph 开销（GB）。
+KV_FRAG_RATIO = 0.05  # PagedAttention 分页块对齐与内部碎片损耗比例（0~1）。
+KV_ADMISSION_WATERMARK = 0.05  # 非空实例新请求入批预留的物理 KV 水位线（防止 100% 满载下高频抢占抖动）。
+
+GPU_SPECS = {  # 仿真支持的异构边缘单卡硬件规格表（24GB 级边缘推理卡，适配 Qwen2.5-7B 物理显存约束）。
+    "RTX_4090_24GB": {  # NVIDIA RTX 4090 24GB 边缘高性能卡规格。
+        "vram_gb": 24.0,  # 标称显存容量（GB）。
+        "peak_flops_bf16": 330.0e12,  # BF16 稠密峰值算力（FLOP/s，330 TFLOPS）。
+        "mem_bandwidth_bps": 1008e9,  # 标称显存带宽（Byte/s，1008 GB/s）。
         "compute_util": 0.45,  # Prefill 阶段有效算力利用率（MFU，0~1）。
         "bandwidth_util": 0.70,  # Decode 阶段有效显存带宽利用率（0~1）。
-        "max_batch_size": 16,  # 单实例最大同时在途请求槽位数 K_s。
+        "gpu_memory_utilization": 0.85,  # 显存安全利用率系数。
+        "runtime_overhead_gb": 3.5,  # 运行时非 KV 显存开销（GB）。
+        "kv_frag_ratio": 0.05,  # PagedAttention 碎片损耗比例。
+        "max_batch_size": 128,  # 单实例最大同时在途请求槽位数 K_s（不早于 KV 容量形成人为瓶颈）。
     },
-    "H100_80GB_SXM": {  # NVIDIA H100 80GB SXM 单卡规格。
-        "vram_gb": 80.0,  # 标称显存容量（GB）。
-        "peak_flops_bf16": 989.5e12,  # BF16 稠密峰值算力（FLOP/s，989.5 TFLOPS）。
-        "mem_bandwidth_bps": 3350e9,  # 标称显存带宽（Byte/s，3350 GB/s）。
+    "A10G_24GB": {  # NVIDIA A10G 24GB 边缘主流推理卡规格。
+        "vram_gb": 24.0,  # 标称显存容量（GB）。
+        "peak_flops_bf16": 125.0e12,  # BF16 稠密峰值算力（FLOP/s，125 TFLOPS）。
+        "mem_bandwidth_bps": 600e9,  # 标称显存带宽（Byte/s，600 GB/s）。
         "compute_util": 0.45,  # Prefill 阶段有效算力利用率（MFU，0~1）。
         "bandwidth_util": 0.70,  # Decode 阶段有效显存带宽利用率（0~1）。
-        "max_batch_size": 24,  # 单实例最大同时在途请求槽位数 K_s。
+        "gpu_memory_utilization": 0.85,  # 显存安全利用率系数。
+        "runtime_overhead_gb": 3.5,  # 运行时非 KV 显存开销（GB）。
+        "kv_frag_ratio": 0.05,  # PagedAttention 碎片损耗比例。
+        "max_batch_size": 96,  # 单实例最大同时在途请求槽位数 K_s。
     },
-    "L40S": {  # NVIDIA L40S 48GB 单卡规格。
-        "vram_gb": 48.0,  # 标称显存容量（GB）。
-        "peak_flops_bf16": 362.05e12,  # BF16 稠密峰值算力（FLOP/s，362.05 TFLOPS）。
-        "mem_bandwidth_bps": 864e9,  # 标称显存带宽（Byte/s，864 GB/s）。
+    "L4_24GB": {  # NVIDIA L4 24GB 低功耗边缘推理卡规格。
+        "vram_gb": 24.0,  # 标称显存容量（GB）。
+        "peak_flops_bf16": 121.0e12,  # BF16 稠密峰值算力（FLOP/s，121 TFLOPS）。
+        "mem_bandwidth_bps": 300e9,  # 标称显存带宽（Byte/s，300 GB/s）。
         "compute_util": 0.45,  # Prefill 阶段有效算力利用率（MFU，0~1）。
         "bandwidth_util": 0.70,  # Decode 阶段有效显存带宽利用率（0~1）。
-        "max_batch_size": 12,  # 单实例最大同时在途请求槽位数 K_s。
+        "gpu_memory_utilization": 0.85,  # 显存安全利用率系数。
+        "runtime_overhead_gb": 3.5,  # 运行时非 KV 显存开销（GB）。
+        "kv_frag_ratio": 0.05,  # PagedAttention 碎片损耗比例。
+        "max_batch_size": 64,  # 单实例最大同时在途请求槽位数 K_s。
     },
 }
 
 GPU_SAMPLING_WEIGHTS = {  # 生成新环境为节点随机配卡时各显卡型号的相对抽样权重（等权即均匀随机）。
-    "A100_80GB_SXM": 1.0,  # A100 80GB SXM 被随机抽中的相对权重。
-    "H100_80GB_SXM": 1.0,  # H100 80GB SXM 被随机抽中的相对权重。
-    "L40S": 1.0,  # L40S 被随机抽中的相对权重。
+    "RTX_4090_24GB": 1.0,  # RTX 4090 24GB 被随机抽中的相对权重。
+    "A10G_24GB": 1.0,  # A10G 24GB 被随机抽中的相对权重。
+    "L4_24GB": 1.0,  # L4 24GB 被随机抽中的相对权重。
 }
 
 
@@ -83,7 +98,7 @@ MAX_COMPUTE_SHARE = 1.0 - 1e-3  # 算力份额 alpha 上界裁剪值，避免挤
 # ============================= 软违约 SLO、动态显存与预测模式配置 =============================
 TTFT_SLO_BASE_S = 1.0  # 首 Token 响应时限基础项（秒）；设 PER_TOKEN=0.0 即退化为纯常数 TTFT SLO。
 TTFT_SLO_PER_TOKEN_S = 0.0005  # 首 Token 响应时限随输入长度放宽的斜率（秒/token）。
-TPOT_SLO_S = 0.020  # 每生成 Token 平均时延上限（秒/token，0.020s 对应 50 tok/s）。
+TPOT_SLO_S = 0.045  # 每生成 Token 平均时延上限（秒/token，0.045s 对应约 22.2 tok/s，适配 24GB 边缘卡带宽）。
 
 KV_ADMISSION_QUANTILE = "none"  # 入批基础 KV 准入模式：none 对齐原生 vLLM（仅查槽位与物理输入显存）；可选 q95 / q90 / q75 / q50 / mean。
 KV_OVERCOMMIT_RATIO = 1.0  # 预测显存准入允许的超卖比例（1.0 表示不主动超卖，>1.0 允许适度超卖）。

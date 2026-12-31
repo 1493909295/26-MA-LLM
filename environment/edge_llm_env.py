@@ -101,6 +101,28 @@ class EdgeLLMEnv(AECEnv):
         self.base_nodes: List[EdgeNode] = copy.deepcopy(self.env_source.global_node_list)
         self.base_graph: nx.Graph = copy.deepcopy(self.env_source.node_graph)
 
+        # 动态硬件观测归一化基准（取集群实例与 GPU_SPECS 规格表中的最大值，避免硬编码 80GB 导致特征塌缩）
+        all_base_insts = [inst for node in self.base_nodes for inst in node.instance_list]
+        self.max_instance_kv_gb: float = max(
+            [inst.total_kv_bytes / 1e9 for inst in all_base_insts] or [1.0]
+        )
+        self.max_instance_tflops: float = max(
+            [inst.effective_flops / 1e12 for inst in all_base_insts]
+            + [
+                float(sp["peak_flops_bf16"]) * float(sp["compute_util"]) / 1e12
+                for sp in getattr(self.config, "GPU_SPECS", {}).values()
+            ]
+            or [1.0]
+        )
+        self.max_instance_bw_gbps: float = max(
+            [inst.effective_bandwidth_bps / 1e9 for inst in all_base_insts]
+            + [
+                float(sp["mem_bandwidth_bps"]) * float(sp["bandwidth_util"]) / 1e9
+                for sp in getattr(self.config, "GPU_SPECS", {}).values()
+            ]
+            or [1.0]
+        )
+
         # 2. 定义 PettingZoo 智能体与动作/观测空间
         self.edge_node_ids: List[str] = [node.node_id for node in self.base_nodes]
         self.num_edge_nodes: int = len(self.edge_node_ids)
@@ -240,7 +262,7 @@ class EdgeLLMEnv(AECEnv):
     def _default_instance_selector(
         self, node: EdgeNode, req: Request, current_time: float
     ) -> Tuple[str, float]:
-        """默认实例选择：优先选择可容纳且剩余物理 KV Cache 最充裕的实例，分配默认算力份额。"""
+        """默认实例选择：优先选择可容纳且剩余物理 KV Cache 最充裕的实例，按均分份额 1/(n+1) 入批。"""
         _ = current_time
         best_inst = node.instance_list[0]
         best_score = (-1, -1.0)
@@ -250,7 +272,8 @@ class EdgeLLMEnv(AECEnv):
             if score > best_score:
                 best_score = score
                 best_inst = inst
-        return best_inst.instance_id, float(self.config.DEFAULT_COMPUTE_SHARE)
+        equal_alpha = 1.0 / float(len(best_inst.running_queue) + 1)
+        return best_inst.instance_id, equal_alpha
 
     # ------------------------ 拓扑通信与跳数规则 ------------------------
     def get_edge_latency(self, src_node_id: str, dst_node_id: str) -> float:
@@ -521,14 +544,19 @@ class EdgeLLMEnv(AECEnv):
             episode_seed = int(self.seed_value)
         self.rng = np.random.default_rng(episode_seed)
 
-        # 深拷贝干净物理节点与拓扑图，并同步当前 config 的动态 KV 准入策略
+        # 深拷贝干净物理节点与拓扑图，并同步当前 config 的动态 KV 准入与水位线策略
         self.nodes = copy.deepcopy(self.base_nodes)
-        kv_q = getattr(self.config, "KV_ADMISSION_QUANTILE", "q90")
+        kv_q = getattr(self.config, "KV_ADMISSION_QUANTILE", "none")
         kv_ratio = getattr(self.config, "KV_OVERCOMMIT_RATIO", 1.0)
+        kv_wm = getattr(self.config, "KV_ADMISSION_WATERMARK", 0.05)
         for node in self.nodes:
             node.reset()
             for inst in node.instance_list:
-                inst.configure_kv_policy(kv_admission_quantile=kv_q, kv_overcommit_ratio=kv_ratio)
+                inst.configure_kv_policy(
+                    kv_admission_quantile=kv_q,
+                    kv_overcommit_ratio=kv_ratio,
+                    kv_admission_watermark=kv_wm,
+                )
         self.node_map = {node.node_id: node for node in self.nodes}
         self.graph = copy.deepcopy(self.base_graph)
 
@@ -740,6 +768,9 @@ class EdgeLLMEnv(AECEnv):
 
     def _encode_node_instances_features(self, node: EdgeNode) -> np.ndarray:
         feats = np.zeros((self.max_inst_per_node, self.INST_FEAT_DIM), dtype=np.float32)
+        kv_scale = max(self.max_instance_kv_gb, 1e-6)
+        tflops_scale = max(self.max_instance_tflops, 1e-6)
+        bw_scale = max(self.max_instance_bw_gbps, 1e-6)
         for idx, inst in enumerate(node.instance_list):
             s = inst.get_state_summary()
             feats[idx] = np.array(
@@ -748,9 +779,9 @@ class EdgeLLMEnv(AECEnv):
                     s["slot_util"],
                     s["prefill_count"] / max(float(inst.max_batch_size), 1.0),
                     s["decode_count"] / max(float(inst.max_batch_size), 1.0),
-                    s["available_kv_gb"] / 80.0,
-                    s["effective_tflops"] / 1000.0,
-                    s["effective_bw_gbps"] / 3500.0,
+                    s["available_kv_gb"] / kv_scale,
+                    s["effective_tflops"] / tflops_scale,
+                    s["effective_bw_gbps"] / bw_scale,
                 ],
                 dtype=np.float32,
             )

@@ -333,6 +333,9 @@ class EnvGenerator:
                     gpu_spec=self.config.GPU_SPECS[gpu_model],
                     model_config=self.config.MODEL_CONFIG,
                     prefill_chunk_size=self.config.PREFILL_CHUNK_SIZE,
+                    kv_admission_quantile=getattr(self.config, "KV_ADMISSION_QUANTILE", "none"),
+                    kv_overcommit_ratio=getattr(self.config, "KV_OVERCOMMIT_RATIO", 1.0),
+                    kv_admission_watermark=getattr(self.config, "KV_ADMISSION_WATERMARK", 0.05),
                 )
                 node.add_instance(inst)
 
@@ -406,6 +409,12 @@ class EnvGenerator:
             f.write(f"实例化显卡总数   : {len(instance_records)} 张\n")
             f.write(f"部署模型         : {self.config.MODEL_CONFIG['model_name']}\n")
             f.write(f"节点间时延范围   : {self.edge_latency_range} s\n")
+            f.write(
+                f"显存扣减参数     : util={getattr(self.config, 'GPU_MEMORY_UTILIZATION', 0.85):.2f}, "
+                f"overhead={getattr(self.config, 'RUNTIME_OVERHEAD_GB', 3.5):.2f} GB, "
+                f"frag={getattr(self.config, 'KV_FRAG_RATIO', 0.05):.2f}, "
+                f"watermark={getattr(self.config, 'KV_ADMISSION_WATERMARK', 0.05):.2f}\n"
+            )
             f.write("=====================================================\n")
 
         self.last_saved_dir = target_dir
@@ -475,6 +484,9 @@ class UseOldEnv:
                 gpu_spec=self.config.GPU_SPECS[gpu_model],
                 model_config=self.config.MODEL_CONFIG,
                 prefill_chunk_size=self.config.PREFILL_CHUNK_SIZE,
+                kv_admission_quantile=getattr(self.config, "KV_ADMISSION_QUANTILE", "none"),
+                kv_overcommit_ratio=getattr(self.config, "KV_OVERCOMMIT_RATIO", 1.0),
+                kv_admission_watermark=getattr(self.config, "KV_ADMISSION_WATERMARK", 0.05),
             )
             if node_id not in node_map:
                 raise ValueError(f"实例 {inst.instance_id} 指向不存在的节点: {node_id}")

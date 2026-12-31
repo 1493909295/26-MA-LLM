@@ -80,6 +80,43 @@ def encode_node_state(
     inst_feats = np.zeros((max_instances, INST_FEAT_DIM), dtype=np.float32)
     inst_mask = np.zeros((max_instances,), dtype=np.float32)
 
+    # 动态硬件尺度归一化（综合当前节点实例与 GPU_SPECS 规格表，消除硬编码尺度与 1-kv_util 共线冗余）
+    gpu_specs = getattr(cfg, "GPU_SPECS", {})
+    model_cfg = getattr(cfg, "MODEL_CONFIG", conf.MODEL_CONFIG)
+    weight_gb = float(model_cfg["weight_memory_gb"])
+    default_util = float(getattr(cfg, "GPU_MEMORY_UTILIZATION", 0.85))
+    default_ov = float(getattr(cfg, "RUNTIME_OVERHEAD_GB", 3.5))
+    default_frag = float(getattr(cfg, "KV_FRAG_RATIO", 0.05))
+
+    spec_kv_gbs = [
+        max(
+            (
+                float(sp["vram_gb"]) * float(sp.get("gpu_memory_utilization", default_util))
+                - weight_gb
+                - float(sp.get("runtime_overhead_gb", default_ov))
+            )
+            * (1.0 - float(sp.get("kv_frag_ratio", default_frag))),
+            1e-6,
+        )
+        for sp in gpu_specs.values()
+    ]
+    spec_tflops = [
+        float(sp["peak_flops_bf16"]) * float(sp["compute_util"]) / 1e12 for sp in gpu_specs.values()
+    ]
+    spec_bws = [
+        float(sp["mem_bandwidth_bps"]) * float(sp["bandwidth_util"]) / 1e9 for sp in gpu_specs.values()
+    ]
+
+    max_kv_gb = max(
+        [inst.total_kv_bytes / 1e9 for inst in node.instance_list[:max_instances]] + spec_kv_gbs or [1.0]
+    )
+    max_tflops = max(
+        [inst.effective_flops / 1e12 for inst in node.instance_list[:max_instances]] + spec_tflops or [1.0]
+    )
+    max_bw_gbps = max(
+        [inst.effective_bandwidth_bps / 1e9 for inst in node.instance_list[:max_instances]] + spec_bws or [1.0]
+    )
+
     for idx, inst in enumerate(node.instance_list[:max_instances]):
         summary = inst.get_state_summary()
         can_fit = 1.0 if (req is not None and inst.can_fit_resources(req)[0]) else 0.0
@@ -90,9 +127,9 @@ def encode_node_state(
                 summary["slot_util"],
                 summary["prefill_count"] / max_slots,
                 summary["decode_count"] / max_slots,
-                summary["available_kv_gb"] / max(summary["total_kv_gb"], 1e-6),
-                summary["effective_tflops"] / 500.0,
-                summary["effective_bw_gbps"] / 2500.0,
+                summary["available_kv_gb"] / max(max_kv_gb, 1e-6),
+                summary["effective_tflops"] / max(max_tflops, 1e-6),
+                summary["effective_bw_gbps"] / max(max_bw_gbps, 1e-6),
                 can_fit,
             ],
             dtype=np.float32,

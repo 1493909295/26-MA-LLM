@@ -25,6 +25,10 @@ class LLMInstance:
         prefill_chunk_size: Optional[int] = None,
         kv_admission_quantile: Optional[str] = None,
         kv_overcommit_ratio: Optional[float] = None,
+        kv_admission_watermark: Optional[float] = None,
+        gpu_memory_utilization: Optional[float] = None,
+        runtime_overhead_gb: Optional[float] = None,
+        kv_frag_ratio: Optional[float] = None,
     ):
         self.instance_id: str = str(instance_id)
         self.node_id: str = str(node_id)
@@ -42,7 +46,7 @@ class LLMInstance:
             conf.PREFILL_CHUNK_SIZE if prefill_chunk_size is None else prefill_chunk_size
         )
         self.kv_admission_quantile: str = str(
-            getattr(conf, "KV_ADMISSION_QUANTILE", "q90")
+            getattr(conf, "KV_ADMISSION_QUANTILE", "none")
             if kv_admission_quantile is None
             else kv_admission_quantile
         ).strip().lower()
@@ -54,27 +58,12 @@ class LLMInstance:
             ),
             1e-3,
         )
-
-        # GPU 硬件与模型显存参数（统一换算为 Byte、FLOP/s、Byte/s）
-        self.vram_bytes: float = float(self.gpu_spec["vram_gb"]) * BYTES_PER_GB
-        self.weight_memory_bytes: float = (
-            float(self.model_config["weight_memory_gb"]) * BYTES_PER_GB
+        raw_watermark = (
+            self.gpu_spec.get("kv_admission_watermark", getattr(conf, "KV_ADMISSION_WATERMARK", 0.05))
+            if kv_admission_watermark is None
+            else kv_admission_watermark
         )
-        self.total_kv_bytes: float = self.vram_bytes - self.weight_memory_bytes
-        if self.total_kv_bytes <= 0.0:
-            raise ValueError(
-                f"实例 {self.instance_id} 的显卡显存 ({self.gpu_spec['vram_gb']} GB) "
-                f"不足以加载模型权重 ({self.model_config['weight_memory_gb']} GB)。"
-            )
-
-        self.peak_flops: float = float(self.gpu_spec["peak_flops_bf16"])
-        self.compute_util: float = float(self.gpu_spec["compute_util"])
-        self.effective_flops: float = self.peak_flops * self.compute_util
-
-        self.mem_bandwidth_bps: float = float(self.gpu_spec["mem_bandwidth_bps"])
-        self.bandwidth_util: float = float(self.gpu_spec["bandwidth_util"])
-        self.effective_bandwidth_bps: float = self.mem_bandwidth_bps * self.bandwidth_util
-        self.max_batch_size: int = int(self.gpu_spec["max_batch_size"])
+        self.kv_admission_watermark: float = min(max(float(raw_watermark), 0.0), 0.99)
 
         # 模型结构常量：单 token KV Cache 占用 kappa = 2 * n_L * d_h * n_kv * b_p
         self.total_params: float = float(self.model_config["total_params"])
@@ -86,6 +75,66 @@ class LLMInstance:
         self.kv_bytes_per_token: float = float(
             2 * self.num_layers * self.head_dim * self.num_kv_heads * self.kv_bytes_per_elem
         )
+
+        # GPU 硬件与 vLLM 风格物理显存参数（扣除安全利用率、运行时激活/CUDA 开销与分页碎片）
+        raw_util = (
+            self.gpu_spec.get("gpu_memory_utilization", getattr(conf, "GPU_MEMORY_UTILIZATION", 0.85))
+            if gpu_memory_utilization is None
+            else gpu_memory_utilization
+        )
+        raw_overhead = (
+            self.gpu_spec.get("runtime_overhead_gb", getattr(conf, "RUNTIME_OVERHEAD_GB", 3.5))
+            if runtime_overhead_gb is None
+            else runtime_overhead_gb
+        )
+        raw_frag = (
+            self.gpu_spec.get("kv_frag_ratio", getattr(conf, "KV_FRAG_RATIO", 0.05))
+            if kv_frag_ratio is None
+            else kv_frag_ratio
+        )
+        self.gpu_memory_utilization: float = float(raw_util)
+        self.runtime_overhead_gb: float = float(raw_overhead)
+        self.kv_frag_ratio: float = float(raw_frag)
+        if not (0.0 < self.gpu_memory_utilization <= 1.0):
+            raise ValueError(
+                f"实例 {self.instance_id} 的 gpu_memory_utilization 必须位于 (0, 1]，当前为 {self.gpu_memory_utilization}"
+            )
+        if self.runtime_overhead_gb < 0.0:
+            raise ValueError(
+                f"实例 {self.instance_id} 的 runtime_overhead_gb 不能为负，当前为 {self.runtime_overhead_gb}"
+            )
+        if not (0.0 <= self.kv_frag_ratio < 1.0):
+            raise ValueError(
+                f"实例 {self.instance_id} 的 kv_frag_ratio 必须位于 [0, 1)，当前为 {self.kv_frag_ratio}"
+            )
+
+        self.vram_bytes: float = float(self.gpu_spec["vram_gb"]) * BYTES_PER_GB
+        self.usable_vram_bytes: float = self.vram_bytes * self.gpu_memory_utilization
+        self.weight_memory_bytes: float = (
+            float(self.model_config["weight_memory_gb"]) * BYTES_PER_GB
+        )
+        self.runtime_overhead_bytes: float = self.runtime_overhead_gb * BYTES_PER_GB
+        raw_kv_bytes: float = (
+            self.usable_vram_bytes - self.weight_memory_bytes - self.runtime_overhead_bytes
+        )
+        self.total_kv_bytes: float = raw_kv_bytes * (1.0 - self.kv_frag_ratio)
+        if self.total_kv_bytes <= 0.0:
+            raise ValueError(
+                f"实例 {self.instance_id} 的有效显存 ({self.usable_vram_bytes / BYTES_PER_GB:.2f} GB, "
+                f"标称 {self.gpu_spec['vram_gb']} GB × {self.gpu_memory_utilization:.2f}) "
+                f"不足以承载模型权重 ({self.model_config['weight_memory_gb']} GB) "
+                f"与运行时开销 ({self.runtime_overhead_gb:.2f} GB)。"
+            )
+        self.max_kv_tokens: int = int(self.total_kv_bytes // self.kv_bytes_per_token)
+
+        self.peak_flops: float = float(self.gpu_spec["peak_flops_bf16"])
+        self.compute_util: float = float(self.gpu_spec["compute_util"])
+        self.effective_flops: float = self.peak_flops * self.compute_util
+
+        self.mem_bandwidth_bps: float = float(self.gpu_spec["mem_bandwidth_bps"])
+        self.bandwidth_util: float = float(self.gpu_spec["bandwidth_util"])
+        self.effective_bandwidth_bps: float = self.mem_bandwidth_bps * self.bandwidth_util
+        self.max_batch_size: int = int(self.gpu_spec["max_batch_size"])
 
         # 运行队列、完成队列与实时物理显存记账
         self.running_queue = RequestQueue()
@@ -105,13 +154,18 @@ class LLMInstance:
         self.total_recompute_tokens: int = 0
 
     def configure_kv_policy(
-        self, kv_admission_quantile: Optional[str] = None, kv_overcommit_ratio: Optional[float] = None
+        self,
+        kv_admission_quantile: Optional[str] = None,
+        kv_overcommit_ratio: Optional[float] = None,
+        kv_admission_watermark: Optional[float] = None,
     ) -> None:
-        """动态更新入批 KV 准入分位数与超卖比例（便于不同实验配置覆写）。"""
+        """动态更新入批 KV 准入分位数、超卖比例与防抖动水位线（便于不同实验配置覆写）。"""
         if kv_admission_quantile is not None:
             self.kv_admission_quantile = str(kv_admission_quantile).strip().lower()
         if kv_overcommit_ratio is not None:
             self.kv_overcommit_ratio = max(float(kv_overcommit_ratio), 1e-3)
+        if kv_admission_watermark is not None:
+            self.kv_admission_watermark = min(max(float(kv_admission_watermark), 0.0), 0.99)
 
     def reset(self) -> None:
         """清空实例队列与运行态统计，用于新回合重置。"""
@@ -196,9 +250,15 @@ class LLMInstance:
         if self.used_kv_bytes + req_input_kv + existing_step_kv > self.total_kv_bytes + self.RESOURCE_EPS:
             return False, "kv_cache_insufficient"
 
-        # 空卡必可放行（防止极端高估预测导致等待队列永久假死锁）
+        # 空卡必可放行（防止极端高估预测或水位线导致等待队列永久假死锁）
         if self.running_queue.is_empty():
             return True, "ok"
+
+        # vLLM 风格入批物理 KV 水位线保护：非空卡预留少量空间给在途 Decode 增长，防止高频抢占抖动
+        if self.kv_admission_watermark > 0.0:
+            wm_limit = self.total_kv_bytes * (1.0 - self.kv_admission_watermark)
+            if self.used_kv_bytes + req_input_kv + existing_step_kv > wm_limit + self.RESOURCE_EPS:
+                return False, "kv_cache_watermark_insufficient"
 
         if self.kv_admission_quantile != "none":
             inflight_est = self.get_predicted_reserved_kv_bytes()
@@ -305,14 +365,18 @@ class LLMInstance:
         reqs = self.running_queue.to_list()
         if not reqs:
             return
+        min_w = max(float(getattr(conf, "MIN_COMPUTE_SHARE", 1e-3)), 1e-6)
         total_w = sum(max(r.compute_weight, 0.0) for r in reqs)
         if total_w <= 0.0:
             uniform_w = 1.0 / float(len(reqs))
             for r in reqs:
                 r.compute_weight = uniform_w
         else:
-            for r in reqs:
-                r.compute_weight = max(r.compute_weight, 0.0) / total_w
+            # 防止大并发槽位下连续接纳导致旧请求权重按 (1-alpha)^k 指数下溢至 1e-9 引发假饿死
+            floored = [max(max(r.compute_weight, 0.0) / total_w, min_w) for r in reqs]
+            floored_sum = sum(floored)
+            for r, w in zip(reqs, floored):
+                r.compute_weight = w / floored_sum
 
     def _finalize_completed_requests(self, finish_time: float) -> List[Request]:
         completed_now: List[Request] = []
@@ -623,6 +687,8 @@ class LLMInstance:
             "decode_count": float(decode_cnt),
             "available_kv_gb": self.get_available_kv_bytes() / BYTES_PER_GB,
             "total_kv_gb": self.total_kv_bytes / BYTES_PER_GB,
+            "max_kv_tokens": float(self.max_kv_tokens),
+            "gpu_memory_utilization": self.gpu_memory_utilization,
             "effective_tflops": self.effective_flops / 1e12,
             "effective_bw_gbps": self.effective_bandwidth_bps / 1e9,
             "preemptions": float(self.total_preemptions),
@@ -635,7 +701,8 @@ class LLMInstance:
             f"运行={len(self.running_queue)}/{self.max_batch_size} "
             f"(P:{int(summary['prefill_count'])}, D:{int(summary['decode_count'])}) | "
             f"物理KV={summary['kv_util'] * 100:.1f}% "
-            f"({summary['available_kv_gb']:.1f}/{summary['total_kv_gb']:.1f} GB 可用) | "
+            f"({summary['available_kv_gb']:.2f}/{summary['total_kv_gb']:.2f} GB, "
+            f"上限={self.max_kv_tokens / 1e3:.1f}k tok) | "
             f"抢占={self.total_preemptions}"
         )
 
