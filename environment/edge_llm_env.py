@@ -566,11 +566,135 @@ class EdgeLLMEnv(AECEnv):
             self.on_instance_feedback(feedback)
         return True, 0.0, feedback
 
+    def _try_admit_fallback(self, node: EdgeNode, req: Request, failed_inst_id: str) -> bool:
+        """
+        主实例选择器校验失败后的同轮多实例回退：
+        按无量纲瓶颈负载率升序静默探测本节点其余未尝试实例（不重复刷爆失败统计与 RL 负反馈），
+        若存在同时通过硬件资源与 admission_validator 校验的空闲/可容纳实例，则立刻接纳消除空转。
+        """
+        other_insts = [inst for inst in node.instance_list if inst.instance_id != failed_inst_id]
+        if not other_insts:
+            return False
+
+        other_insts.sort(
+            key=lambda inst: (
+                max(inst.get_kv_utilization(), inst.get_slot_utilization()),
+                inst.get_kv_utilization(),
+                inst.get_slot_utilization(),
+                -inst.get_available_kv_bytes(),
+            )
+        )
+
+        for alt_inst in other_insts:
+            self._sync_single_instance(node, alt_inst)
+            can_fit, _ = alt_inst.can_fit_resources(req)
+            if not can_fit:
+                continue
+
+            active_prefill = sum(1 for r in alt_inst.running_queue if not r.is_prefill_done())
+            alt_alpha = 1.0 / float(active_prefill + 1)
+            if self.admission_validator is not None:
+                val_ok, _ = self.admission_validator(alt_inst, req, alt_alpha, self.current_time)
+                if not val_ok:
+                    continue
+
+            node.remove_waiting_request(req.request_id)
+            admitted, _, completed, preempted = alt_inst.admit_request(
+                req, alt_alpha, self.current_time
+            )
+            if completed:
+                node.record_completed_requests(completed)
+                self._notify_completed_requests(node.node_id, completed)
+            if preempted:
+                node.requeue_preempted_requests(preempted, self.current_time)
+                self._notify_preempted_requests(node.node_id, preempted)
+            if not admitted:
+                node.waiting_queue.push(req)
+                continue
+
+            self._schedule_instance_completion(alt_inst)
+            feedback = {
+                "time": self.current_time,
+                "node_id": node.node_id,
+                "request_id": req.request_id,
+                "instance_id": alt_inst.instance_id,
+                "alpha": float(alt_alpha),
+                "success": True,
+                "reason": "ok_fallback",
+                "reward": 0.0,
+                "fallback": True,
+            }
+            self.recent_instance_feedbacks.append(feedback)
+            if self.on_instance_feedback is not None:
+                self.on_instance_feedback(feedback)
+            return True
+
+        return False
+
+    def _force_admit_on_empty_node(self, node: EdgeNode) -> int:
+        """
+        全空节点防永久停滞兜底：
+        仅当本节点所有实例均空载（无任何在途请求与后续完成事件）但等待队列仍非空时触发。
+        空卡不存在任何在途批次干扰，因此绕过 admission_validator 将最高优先物理可容纳请求
+        强制派发至最优空卡，确保系统必有完成事件推进、杜绝回合末永久滞留。
+        """
+        if node.waiting_queue.is_empty():
+            return 0
+        if any(not inst.running_queue.is_empty() for inst in node.instance_list):
+            return 0
+
+        ranked_candidates = self.queue_ranker(node, self.current_time)
+        for req in ranked_candidates:
+            capable = [inst for inst in node.instance_list if inst.can_fit_resources(req)[0]]
+            if not capable:
+                continue
+            best_inst = max(
+                capable,
+                key=lambda inst: (
+                    inst.get_available_kv_bytes(),
+                    inst.effective_flops,
+                    inst.effective_bandwidth_bps,
+                ),
+            )
+            node.remove_waiting_request(req.request_id)
+            admitted, _, completed, preempted = best_inst.admit_request(
+                req, 1.0, self.current_time
+            )
+            if completed:
+                node.record_completed_requests(completed)
+                self._notify_completed_requests(node.node_id, completed)
+            if preempted:
+                node.requeue_preempted_requests(preempted, self.current_time)
+                self._notify_preempted_requests(node.node_id, preempted)
+            if not admitted:
+                node.waiting_queue.push(req)
+                continue
+
+            self._schedule_instance_completion(best_inst)
+            feedback = {
+                "time": self.current_time,
+                "node_id": node.node_id,
+                "request_id": req.request_id,
+                "instance_id": best_inst.instance_id,
+                "alpha": 1.0,
+                "success": True,
+                "reason": "ok_empty_node_guard",
+                "reward": 0.0,
+                "fallback": True,
+            }
+            self.recent_instance_feedbacks.append(feedback)
+            if self.on_instance_feedback is not None:
+                self.on_instance_feedback(feedback)
+            return 1
+
+        return 0
+
     def dispatch_node_waiting_queue(self, node_id: str) -> int:
         """
-        持续调度指定节点的等待队列，直到队列为空或本轮剩余候选请求全部无法接纳：
-        - 软违约模式下不丢弃任何等待请求；
-        - 若某条请求校验失败，立即返回失败奖励、保留在等待队列并顺延尝试下一条候选请求。
+        持续调度指定节点的等待队列，直到队列为空或本轮剩余候选请求在全部实例上均无法接纳：
+        - 软违约模式下不丢弃任何物理可容纳的等待请求；
+        - 主选择器失败后保留即时失败惩罚，并按配置探测本节点其余空闲/可容纳实例消除浪费；
+        - 若全节点所有实例均空载但队列仍非空，触发空节点防停滞兜底，保证零永久卡死。
         """
         node = self.node_map[node_id]
         completed, preempted = node.sync_all_instances(self.current_time)
@@ -585,6 +709,8 @@ class EdgeLLMEnv(AECEnv):
         admitted_count = 0
         failed_in_round: Set[str] = set()
         max_node_kv_tokens = max((inst.max_kv_tokens for inst in node.instance_list), default=0)
+        enable_fallback = bool(getattr(self.config, "ENABLE_DISPATCH_FALLBACK", True))
+        enable_empty_guard = bool(getattr(self.config, "ENABLE_EMPTY_NODE_GUARD", True))
 
         while not node.waiting_queue.is_empty():
             ranked_candidates = self.queue_ranker(node, self.current_time)
@@ -607,8 +733,18 @@ class EdgeLLMEnv(AECEnv):
             success, _, _ = self.try_admit_request(node, next_req, inst_id, alpha)
             if success:
                 admitted_count += 1
+            elif enable_fallback and self._try_admit_fallback(node, next_req, inst_id):
+                admitted_count += 1
             else:
                 failed_in_round.add(next_req.request_id)
+
+        # 第 2 层兜底：若整节点所有实例全空但仍有等待请求，强制派发 1 条防零事件永久停滞
+        if (
+            enable_empty_guard
+            and not node.waiting_queue.is_empty()
+            and all(inst.running_queue.is_empty() for inst in node.instance_list)
+        ):
+            admitted_count += self._force_admit_on_empty_node(node)
 
         return admitted_count
 
@@ -701,51 +837,64 @@ class EdgeLLMEnv(AECEnv):
 
     def _advance_until_next_decision(self) -> None:
         """纯事件驱动推进：自动处理完成/抢占与单跳抵达事件，直到遇到下一个需要路由决策的请求。"""
-        while self.event_queue:
-            event_time, _, _, event_type, payload = heapq.heappop(self.event_queue)
-            self.current_time = max(self.current_time, float(event_time))
+        enable_empty_guard = bool(getattr(self.config, "ENABLE_EMPTY_NODE_GUARD", True))
+        while True:
+            while self.event_queue:
+                event_time, _, _, event_type, payload = heapq.heappop(self.event_queue)
+                self.current_time = max(self.current_time, float(event_time))
 
-            if event_type == EVENT_INSTANCE_COMPLETION:
-                node_id = payload["node_id"]
-                inst_id = payload["instance_id"]
-                version = payload["version"]
-                node = self.node_map[node_id]
-                inst = node.get_instance(inst_id)
-                if version != inst.schedule_version:
-                    continue  # 过期预测事件，直接忽略
+                if event_type == EVENT_INSTANCE_COMPLETION:
+                    node_id = payload["node_id"]
+                    inst_id = payload["instance_id"]
+                    version = payload["version"]
+                    node = self.node_map[node_id]
+                    inst = node.get_instance(inst_id)
+                    if version != inst.schedule_version:
+                        continue  # 过期预测事件，直接忽略
 
-                self._sync_single_instance(node, inst)
-                self.dispatch_node_waiting_queue(node_id)
-                continue
-
-            if event_type == EVENT_TRANSFER_ARRIVAL:
-                req = self.request_map[payload["request_id"]]
-                node_id = payload["node_id"]
-                node = self.node_map[node_id]
-
-                if not self.can_forward_request(req):
-                    # 达到跳数上限（含单跳模式）：直接入等待队列并触发阶段二+三调度
-                    node.enqueue_waiting(req, self.current_time)
+                    self._sync_single_instance(node, inst)
                     self.dispatch_node_waiting_queue(node_id)
                     continue
 
-                # 允许多跳/无限跳：交由目标边缘节点智能体再次做路由决策
-                self._sync_all_nodes_to_current_time()
-                self.current_request = req
-                self.agent_selection = node_id
-                self._refresh_infos()
-                return
+                if event_type == EVENT_TRANSFER_ARRIVAL:
+                    req = self.request_map[payload["request_id"]]
+                    node_id = payload["node_id"]
+                    node = self.node_map[node_id]
 
-            if event_type == EVENT_REQUEST_ARRIVAL:
-                req = self.request_map[payload["request_id"]]
-                node_id = payload["node_id"]
-                self._sync_all_nodes_to_current_time()
-                self.current_request = req
-                self.agent_selection = node_id
-                self._refresh_infos()
-                return
+                    if not self.can_forward_request(req):
+                        # 达到跳数上限（含单跳模式）：直接入等待队列并触发阶段二+三调度
+                        node.enqueue_waiting(req, self.current_time)
+                        self.dispatch_node_waiting_queue(node_id)
+                        continue
 
-        # 事件队列已耗尽：执行收尾同步并置全体终止
+                    # 允许多跳/无限跳：交由目标边缘节点智能体再次做路由决策
+                    self._sync_all_nodes_to_current_time()
+                    self.current_request = req
+                    self.agent_selection = node_id
+                    self._refresh_infos()
+                    return
+
+                if event_type == EVENT_REQUEST_ARRIVAL:
+                    req = self.request_map[payload["request_id"]]
+                    node_id = payload["node_id"]
+                    self._sync_all_nodes_to_current_time()
+                    self.current_request = req
+                    self.agent_selection = node_id
+                    self._refresh_infos()
+                    return
+
+            # 第 3 层兜底：事件堆耗尽前巡检各节点等待队列，若仍有滞留请求则触发派发并继续推进
+            if enable_empty_guard:
+                pending_nodes = [n.node_id for n in self.nodes if not n.waiting_queue.is_empty()]
+                if pending_nodes:
+                    self._sync_all_nodes_to_current_time(trigger_dispatch=False)
+                    for nid in pending_nodes:
+                        self.dispatch_node_waiting_queue(nid)
+                    if self.event_queue:
+                        continue
+            break
+
+        # 事件队列已耗尽且全网等待队列排空：执行收尾同步并置全体终止
         self._finalize_episode()
 
     def _finalize_episode(self) -> None:

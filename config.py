@@ -133,6 +133,8 @@ QUEUE_LENGTH_SCALE = 20.0  # 观测特征中等待队列长度的归一化尺度
 TOKEN_LENGTH_SCALE = 4096.0  # 观测特征中请求输入/输出 token 长度的归一化尺度。
 TIME_HORIZON_SCALE_S = 60.0  # 观测特征中剩余时限与时延的归一化时间尺度（秒）。
 INSTANCE_ADMISSION_FAIL_REWARD = -1.0  # 阶段三所选实例与算力策略校验失败时的即时惩罚奖励。
+ENABLE_DISPATCH_FALLBACK = True  # 主实例选择器校验失败后，是否在同一派发轮次内顺延探测本节点其余空闲/可容纳实例。
+ENABLE_EMPTY_NODE_GUARD = True  # 全节点所有实例均空载但等待队列非空时，是否强制兜底派发首条物理可容纳请求防永久停滞。
 
 
 # ============================= 随机种子与复现控制 =============================
