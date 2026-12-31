@@ -5,6 +5,7 @@ import numpy as np
 import torch
 
 import config as conf
+from environment.edge_llm_env import compute_routing_hop_cost, compute_routing_qos_reward
 from environment.request import Request
 from edge_router.masac.masac_agent import GPUResidentRoutingBuffer, MASACAgent
 from node_scheduler.sac.sac_agent import resolve_device
@@ -14,49 +15,19 @@ def compute_routing_reward(
     outcome_event: Dict[str, Any], hop_record: Dict[str, Any], config=None
 ) -> float:
     """
-    计算单跳跨边缘路由动作的综合软违约奖励：
+    计算单跳跨边缘路由动作的综合软违约奖励（复用 EdgeLLMEnv 单一真源奖励函数）：
     - 终局服务质量项（沿该请求整条转发链回填）：基础完成收益 - 归一化端到端耗时 -
       TTFT/TPOT 连续超标代价 - TTFT/TPOT 软违约门槛惩罚 - 全程 OOM 抢占惩罚；
     - 本跳转发开销项：若选择转发至其他节点，额外扣除基础转发成本、传输时延惩罚及多跳递增惩罚。
     """
-    cfg = conf if config is None else config
-    status = outcome_event.get("status")
-
-    if status == Request.STATUS_COMPLETED:
-        turnaround = float(outcome_event.get("turnaround_time_s") or 0.0)
-        e2e_slo = max(float(outcome_event.get("effective_e2e_slo_s") or 1.0), 1e-3)
-        e2e_ratio = min(turnaround / e2e_slo, 4.0)
-        over_ttft = min(float(outcome_event.get("ttft_overage") or 0.0), 3.0)
-        over_tpot = min(float(outcome_event.get("tpot_overage") or 0.0), 3.0)
-        preempt_cnt = int(outcome_event.get("preemption_count") or 0)
-
-        reward = (
-            float(cfg.MASAC_COMPLETION_REWARD)
-            - float(cfg.MASAC_LATENCY_COST_WEIGHT) * e2e_ratio
-            - float(cfg.MASAC_SLO_OVERAGE_WEIGHT) * (over_ttft + over_tpot)
-        )
-        if not outcome_event.get("ttft_slo_met", True):
-            reward -= float(cfg.MASAC_TTFT_VIOLATION_PENALTY)
-        if not outcome_event.get("tpot_slo_met", True):
-            reward -= float(cfg.MASAC_TPOT_VIOLATION_PENALTY)
-        if preempt_cnt > 0:
-            reward -= float(cfg.MASAC_PREEMPTION_PENALTY) * float(preempt_cnt)
-    else:
-        reward = -float(cfg.MASAC_TTFT_VIOLATION_PENALTY + cfg.MASAC_TPOT_VIOLATION_PENALTY)
-
-    # 叠加本跳跨节点转发开销（留本地时为 0）
+    reward = compute_routing_qos_reward(outcome_event, config=config)
     if hop_record["is_forward"]:
-        hop_num = int(hop_record["hop_num"])  # 第 1 次转发为 1，第 2 次转发为 2...
-        lat_norm = float(hop_record["hop_latency_s"]) / max(float(cfg.TIME_HORIZON_SCALE_S), 1e-6)
-        multihop_extra = float(cfg.MASAC_MULTIHOP_PENALTY_COEFF) * (
-            max(hop_num - 1, 0) ** float(cfg.MASAC_MULTIHOP_PENALTY_EXP)
+        reward -= compute_routing_hop_cost(
+            is_forward=True,
+            hop_num=int(hop_record["hop_num"]),
+            hop_latency_s=float(hop_record["hop_latency_s"]),
+            config=config,
         )
-        reward -= (
-            float(cfg.MASAC_FORWARD_BASE_PENALTY)
-            + float(cfg.MASAC_TRANSFER_LATENCY_WEIGHT) * lat_norm
-            + multihop_extra
-        )
-
     return float(reward)
 
 

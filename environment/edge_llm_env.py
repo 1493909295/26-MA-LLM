@@ -39,6 +39,59 @@ AdmissionValidatorFn = Callable[[LLMInstance, Request, float, float], Tuple[bool
 InstanceFeedbackFn = Callable[[Dict[str, Any]], None]
 RequestCompletedFn = Callable[[str, Request, float], None]
 RequestPreemptedFn = Callable[[str, Request, float], None]
+RoutingQosRewardFn = Callable[[Dict[str, Any], Any], float]
+
+
+def compute_routing_hop_cost(
+    is_forward: bool,
+    hop_num: int,
+    hop_latency_s: float,
+    config=None,
+) -> float:
+    """计算单跳跨边缘转发的即时开销（基础转发成本 + 归一化传输时延 + 多跳递增惩罚）；留本地返回 0.0。"""
+    if not is_forward:
+        return 0.0
+    cfg = conf if config is None else config
+    lat_norm = float(hop_latency_s) / max(float(cfg.TIME_HORIZON_SCALE_S), 1e-6)
+    multihop_extra = float(cfg.MASAC_MULTIHOP_PENALTY_COEFF) * (
+        max(int(hop_num) - 1, 0) ** float(cfg.MASAC_MULTIHOP_PENALTY_EXP)
+    )
+    return float(
+        float(cfg.MASAC_FORWARD_BASE_PENALTY)
+        + float(cfg.MASAC_TRANSFER_LATENCY_WEIGHT) * lat_norm
+        + multihop_extra
+    )
+
+
+def compute_routing_qos_reward(outcome_event: Dict[str, Any], config=None) -> float:
+    """
+    计算请求终局的路由 QoS 奖励（单一真源，同时供 EdgeLLMEnv AEC 标准奖励与 MASACRouter 复用）：
+    基础完成收益 - 归一化端到端耗时 - TTFT/TPOT 连续超标代价 - TTFT/TPOT 违约惩罚 - OOM 抢占惩罚。
+    """
+    cfg = conf if config is None else config
+    status = outcome_event.get("status")
+    if status == Request.STATUS_COMPLETED:
+        turnaround = float(outcome_event.get("turnaround_time_s") or 0.0)
+        e2e_slo = max(float(outcome_event.get("effective_e2e_slo_s") or 1.0), 1e-3)
+        e2e_ratio = min(turnaround / e2e_slo, 4.0)
+        over_ttft = min(float(outcome_event.get("ttft_overage") or 0.0), 3.0)
+        over_tpot = min(float(outcome_event.get("tpot_overage") or 0.0), 3.0)
+        preempt_cnt = int(outcome_event.get("preemption_count") or 0)
+
+        reward = (
+            float(cfg.MASAC_COMPLETION_REWARD)
+            - float(cfg.MASAC_LATENCY_COST_WEIGHT) * e2e_ratio
+            - float(cfg.MASAC_SLO_OVERAGE_WEIGHT) * (over_ttft + over_tpot)
+        )
+        if not outcome_event.get("ttft_slo_met", True):
+            reward -= float(cfg.MASAC_TTFT_VIOLATION_PENALTY)
+        if not outcome_event.get("tpot_slo_met", True):
+            reward -= float(cfg.MASAC_TPOT_VIOLATION_PENALTY)
+        if preempt_cnt > 0:
+            reward -= float(cfg.MASAC_PREEMPTION_PENALTY) * float(preempt_cnt)
+        return float(reward)
+
+    return -float(cfg.MASAC_TTFT_VIOLATION_PENALTY + cfg.MASAC_TPOT_VIOLATION_PENALTY)
 
 
 class EdgeLLMEnv(AECEnv):
@@ -76,6 +129,7 @@ class EdgeLLMEnv(AECEnv):
         on_instance_feedback: Optional[InstanceFeedbackFn] = None,
         on_request_completed: Optional[RequestCompletedFn] = None,
         on_request_preempted: Optional[RequestPreemptedFn] = None,
+        routing_qos_reward_fn: Optional[RoutingQosRewardFn] = None,
     ):
         super().__init__()
         self.config = conf if config is None else config
@@ -184,6 +238,9 @@ class EdgeLLMEnv(AECEnv):
         self.on_instance_feedback: Optional[InstanceFeedbackFn] = on_instance_feedback
         self.on_request_completed: Optional[RequestCompletedFn] = on_request_completed
         self.on_request_preempted: Optional[RequestPreemptedFn] = on_request_preempted
+        self.routing_qos_reward_fn: RoutingQosRewardFn = (
+            compute_routing_qos_reward if routing_qos_reward_fn is None else routing_qos_reward_fn
+        )
 
         # 4. 运行期状态容器（在 reset 中初始化）
         self.nodes: List[EdgeNode] = []
@@ -206,6 +263,7 @@ class EdgeLLMEnv(AECEnv):
         self.infos: Dict[str, Dict[str, Any]] = {a: {} for a in self.possible_agents}
 
         self.routing_matrix: Dict[str, Dict[str, int]] = {}
+        self._request_route_agents: Dict[str, List[str]] = {}
         self.recent_instance_feedbacks: List[Dict[str, Any]] = []
         self.pending_outcome_events: List[Dict[str, Any]] = []
         self.total_admission_failures: int = 0
@@ -335,31 +393,40 @@ class EdgeLLMEnv(AECEnv):
         )
 
     def _record_outcome_event(self, node_id: str, req: Request) -> None:
-        """记录请求的软违约终局事实，供上层节点间路由器结算奖励（仅在请求完成后产出）。"""
-        self.pending_outcome_events.append(
-            {
-                "request_id": req.request_id,
-                "node_id": str(node_id),
-                "status": req.status,
-                "time": float(self.current_time),
-                "turnaround_time_s": req.get_turnaround_time(),
-                "ttft_s": req.get_ttft(),
-                "tpot_s": req.get_tpot(),
-                "e2e_tpot_s": req.get_e2e_tpot(),
-                "ttft_slo_s": float(req.ttft_slo_s),
-                "tpot_slo_s": float(req.tpot_slo_s),
-                "effective_e2e_slo_s": float(req.get_effective_e2e_slo_s()),
-                "ttft_slo_met": req.is_ttft_slo_met(),
-                "tpot_slo_met": req.is_tpot_slo_met(),
-                "slo_met": req.is_slo_met(),
-                "ttft_overage": float(req.get_ttft_overage_ratio()),
-                "tpot_overage": float(req.get_tpot_overage_ratio()),
-                "preemption_count": int(req.preemption_count),
-                "kv_truncated": bool(req.kv_truncated),
-                "routing_hop_count": int(req.routing_hop_count),
-                "cumulative_transfer_latency_s": float(req.cumulative_transfer_latency_s),
-            }
-        )
+        """
+        记录请求的软违约终局事实，同时按标准 PettingZoo AECEnv 协议将终局 QoS 奖励回填至
+        该请求经历的全部路由智能体 self.rewards[hop_agent]（并保留 pending_outcome_events 供精确信用分配）。
+        """
+        outcome_event = {
+            "request_id": req.request_id,
+            "node_id": str(node_id),
+            "status": req.status,
+            "time": float(self.current_time),
+            "turnaround_time_s": req.get_turnaround_time(),
+            "ttft_s": req.get_ttft(),
+            "tpot_s": req.get_tpot(),
+            "e2e_tpot_s": req.get_e2e_tpot(),
+            "ttft_slo_s": float(req.ttft_slo_s),
+            "tpot_slo_s": float(req.tpot_slo_s),
+            "effective_e2e_slo_s": float(req.get_effective_e2e_slo_s()),
+            "ttft_slo_met": req.is_ttft_slo_met(),
+            "tpot_slo_met": req.is_tpot_slo_met(),
+            "slo_met": req.is_slo_met(),
+            "ttft_overage": float(req.get_ttft_overage_ratio()),
+            "tpot_overage": float(req.get_tpot_overage_ratio()),
+            "preemption_count": int(req.preemption_count),
+            "kv_truncated": bool(req.kv_truncated),
+            "routing_hop_count": int(req.routing_hop_count),
+            "cumulative_transfer_latency_s": float(req.cumulative_transfer_latency_s),
+        }
+        self.pending_outcome_events.append(outcome_event)
+
+        hop_agents = self._request_route_agents.pop(req.request_id, [])
+        if hop_agents:
+            qos_reward = float(self.routing_qos_reward_fn(outcome_event, self.config))
+            for hop_agent in hop_agents:
+                if hop_agent in self.rewards:
+                    self.rewards[hop_agent] += qos_reward
 
     def pop_outcome_events(self) -> List[Dict[str, Any]]:
         """弹出并返回自上次调用以来产生的所有请求完成终局事件。"""
@@ -592,6 +659,7 @@ class EdgeLLMEnv(AECEnv):
         self.routing_matrix = {
             src: {dst: 0 for dst in self.edge_node_ids} for src in self.edge_node_ids
         }
+        self._request_route_agents = {}
 
         self.agents = self.possible_agents[:]
         self.rewards = {a: 0.0 for a in self.agents}
@@ -681,17 +749,21 @@ class EdgeLLMEnv(AECEnv):
         self._finalize_episode()
 
     def _finalize_episode(self) -> None:
-        """回合收尾：同步残余状态并置全体智能体终止（无硬超时丢弃）。"""
+        """回合收尾：同步残余状态、结算并累加末波终局奖励后置全体智能体终止（无硬超时丢弃）。"""
         self._sync_all_nodes_to_current_time(trigger_dispatch=False)
+        self._accumulate_rewards()
+        self.rewards = {a: 0.0 for a in self.agents}
         self.current_request = None
         for agent in self.agents:
             self.terminations[agent] = True
         if self.agents:
             self.agent_selection = self.agents[0]
+        else:
+            self.agent_selection = None
         self._refresh_infos()
 
     def step(self, action: Optional[int]) -> None:
-        """PettingZoo AECEnv 标准 step：执行当前智能体的跨边缘路由动作并推进至下一决策点。"""
+        """PettingZoo AECEnv 标准 step：执行当前智能体的跨边缘路由动作、推进至下一决策点并累加奖励。"""
         if not self.has_reset:
             raise RuntimeError("调用 step() 前必须先调用 reset()。")
         if self.agent_selection is None:
@@ -711,6 +783,7 @@ class EdgeLLMEnv(AECEnv):
 
         if self.current_request is None:
             self._advance_until_next_decision()
+            self._accumulate_rewards()
             return
 
         action_idx = int(action)
@@ -724,6 +797,7 @@ class EdgeLLMEnv(AECEnv):
         req = self.current_request
         self.current_request = None
         self.routing_matrix[agent][target_node_id] += 1
+        self._request_route_agents.setdefault(req.request_id, []).append(agent)
 
         if target_node_id == agent:
             node = self.node_map[agent]
@@ -732,14 +806,21 @@ class EdgeLLMEnv(AECEnv):
         else:
             latency_s = self.get_edge_latency(agent, target_node_id)
             req.record_routing_hop(target_node_id, latency_s)
+            hop_cost = compute_routing_hop_cost(
+                is_forward=True,
+                hop_num=req.routing_hop_count,
+                hop_latency_s=latency_s,
+                config=self.config,
+            )
+            self.rewards[agent] -= hop_cost
             self._push_event(
                 event_time=self.current_time + latency_s,
                 event_type=EVENT_TRANSFER_ARRIVAL,
                 payload={"request_id": req.request_id, "node_id": target_node_id},
             )
 
-        self._accumulate_rewards()
         self._advance_until_next_decision()
+        self._accumulate_rewards()
 
     # ------------------------ 零真值泄露的观测与全局状态构造 ------------------------
     def _encode_request_features(self, req: Optional[Request]) -> np.ndarray:
