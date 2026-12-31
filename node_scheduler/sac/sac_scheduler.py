@@ -7,7 +7,7 @@ import torch
 
 import config as conf
 from environment.edge_node import EdgeNode
-from environment.instance import LLMInstance
+from environment.instance import BYTES_PER_GIB, LLMInstance
 from environment.request import Request
 from node_scheduler.sac.sac_agent import (
     GPUResidentReplayBuffer,
@@ -108,7 +108,9 @@ def encode_node_state(
     ]
 
     max_kv_gb = max(
-        [inst.total_kv_bytes / 1e9 for inst in node.instance_list[:max_instances]] + spec_kv_gbs or [1.0]
+        [inst.total_kv_bytes / BYTES_PER_GIB for inst in node.instance_list[:max_instances]]
+        + spec_kv_gbs
+        or [1.0]
     )
     max_tflops = max(
         [inst.effective_flops / 1e12 for inst in node.instance_list[:max_instances]] + spec_tflops or [1.0]

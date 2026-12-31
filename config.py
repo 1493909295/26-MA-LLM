@@ -64,7 +64,7 @@ GPU_SPECS = {  # 仿真支持的异构边缘单卡硬件规格表（24GB 级边�
         "gpu_memory_utilization": 0.85,  # 显存安全利用率系数。
         "runtime_overhead_gb": 3.5,  # 运行时非 KV 显存开销（GB）。
         "kv_frag_ratio": 0.05,  # PagedAttention 碎片损耗比例。
-        "max_batch_size": 64,  # 单实例最大同时在途请求槽位数 K_s。
+        "max_batch_size": 72,  # 单实例最大同时在途请求槽位数 K_s（二进制 GiB 下满足 KV 可达性）。
     },
 }
 

@@ -17,7 +17,7 @@ from environment.env_generate import (
     build_or_load_environment,
     generate_requests,
 )
-from environment.instance import LLMInstance
+from environment.instance import BYTES_PER_GIB, LLMInstance
 from environment.request import Request
 
 
@@ -104,7 +104,7 @@ class EdgeLLMEnv(AECEnv):
         # 动态硬件观测归一化基准（取集群实例与 GPU_SPECS 规格表中的最大值，避免硬编码 80GB 导致特征塌缩）
         all_base_insts = [inst for node in self.base_nodes for inst in node.instance_list]
         self.max_instance_kv_gb: float = max(
-            [inst.total_kv_bytes / 1e9 for inst in all_base_insts] or [1.0]
+            [inst.total_kv_bytes / BYTES_PER_GIB for inst in all_base_insts] or [1.0]
         )
         self.max_instance_tflops: float = max(
             [inst.effective_flops / 1e12 for inst in all_base_insts]
@@ -262,13 +262,22 @@ class EdgeLLMEnv(AECEnv):
     def _default_instance_selector(
         self, node: EdgeNode, req: Request, current_time: float
     ) -> Tuple[str, float]:
-        """默认实例选择：优先选择可容纳且剩余物理 KV Cache 最充裕的实例，按活跃 Prefill 数均分预算配额。"""
+        """默认实例选择：在可容纳实例中优先选无量纲瓶颈负载率最低者（消除异构显存偏置），平手优先大容量。"""
         _ = current_time
         best_inst = node.instance_list[0]
-        best_score = (-1, -1.0)
+        best_score = (-1, -2.0, -2.0, -2.0, -1.0)
         for inst in node.instance_list:
             can_fit, _ = inst.can_fit_resources(req)
-            score = (1 if can_fit else 0, inst.get_available_kv_bytes())
+            kv_util = inst.get_kv_utilization()
+            slot_util = inst.get_slot_utilization()
+            bottleneck_load = max(kv_util, slot_util)
+            score = (
+                1 if can_fit else 0,
+                -bottleneck_load,
+                -kv_util,
+                -slot_util,
+                inst.get_available_kv_bytes(),
+            )
             if score > best_score:
                 best_score = score
                 best_inst = inst

@@ -6,7 +6,8 @@ import config as conf
 from environment.request import Request, RequestQueue
 
 
-BYTES_PER_GB = 1e9
+BYTES_PER_GIB = float(1024 ** 3)  # 二进制显存容量换算常数（1 GiB = 1,073,741,824 B）
+BYTES_PER_GB = BYTES_PER_GIB  # 向后兼容别名（显存容量统一按二进制 GiB 计量；带宽仍按十进制 1e9 B/s）
 
 
 class LLMInstance:
@@ -116,22 +117,22 @@ class LLMInstance:
                 f"实例 {self.instance_id} 的 kv_frag_ratio 必须位于 [0, 1)，当前为 {self.kv_frag_ratio}"
             )
 
-        self.vram_bytes: float = float(self.gpu_spec["vram_gb"]) * BYTES_PER_GB
+        self.vram_bytes: float = float(self.gpu_spec["vram_gb"]) * BYTES_PER_GIB
         self.usable_vram_bytes: float = self.vram_bytes * self.gpu_memory_utilization
         self.weight_memory_bytes: float = (
-            float(self.model_config["weight_memory_gb"]) * BYTES_PER_GB
+            float(self.model_config["weight_memory_gb"]) * BYTES_PER_GIB
         )
-        self.runtime_overhead_bytes: float = self.runtime_overhead_gb * BYTES_PER_GB
+        self.runtime_overhead_bytes: float = self.runtime_overhead_gb * BYTES_PER_GIB
         raw_kv_bytes: float = (
             self.usable_vram_bytes - self.weight_memory_bytes - self.runtime_overhead_bytes
         )
         self.total_kv_bytes: float = raw_kv_bytes * (1.0 - self.kv_frag_ratio)
         if self.total_kv_bytes <= 0.0:
             raise ValueError(
-                f"实例 {self.instance_id} 的有效显存 ({self.usable_vram_bytes / BYTES_PER_GB:.2f} GB, "
-                f"标称 {self.gpu_spec['vram_gb']} GB × {self.gpu_memory_utilization:.2f}) "
-                f"不足以承载模型权重 ({self.model_config['weight_memory_gb']} GB) "
-                f"与运行时开销 ({self.runtime_overhead_gb:.2f} GB)。"
+                f"实例 {self.instance_id} 的有效显存 ({self.usable_vram_bytes / BYTES_PER_GIB:.2f} GiB, "
+                f"标称 {self.gpu_spec['vram_gb']} GiB × {self.gpu_memory_utilization:.2f}) "
+                f"不足以承载模型权重 ({self.model_config['weight_memory_gb']} GiB) "
+                f"与运行时开销 ({self.runtime_overhead_gb:.2f} GiB)。"
             )
         self.max_kv_tokens: int = int(self.total_kv_bytes // self.kv_bytes_per_token)
 
@@ -1082,8 +1083,8 @@ class LLMInstance:
             "running_count": float(len(running_reqs)),
             "prefill_count": float(prefill_cnt),
             "decode_count": float(decode_cnt),
-            "available_kv_gb": self.get_available_kv_bytes() / BYTES_PER_GB,
-            "total_kv_gb": self.total_kv_bytes / BYTES_PER_GB,
+            "available_kv_gb": self.get_available_kv_bytes() / BYTES_PER_GIB,
+            "total_kv_gb": self.total_kv_bytes / BYTES_PER_GIB,
             "max_kv_tokens": float(self.max_kv_tokens),
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "effective_tflops": self.effective_flops / 1e12,
