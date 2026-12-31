@@ -98,6 +98,7 @@ class Request:
         self.preemption_count: int = 0
         self.last_preempt_time: Optional[float] = None
         self.recompute_tokens_wasted: int = 0
+        self.kv_truncated: bool = False  # 是否因单请求撞及单卡物理 KV 硬上限而提前截断完工（对齐 vLLM finish_reason="length"）
 
         # 抢占后二次排队与重算 Prefill 耗时精确拆分（用于全生命周期等待统计与纯净解码 TPOT）
         self.pre_ft_requeue_wait_s: float = 0.0
@@ -186,6 +187,14 @@ class Request:
             self.post_ft_recompute_emitted_tokens += 1
             self._in_post_ft_recompute_prefill = False
         self.status = self.STATUS_COMPLETED
+
+    def mark_kv_truncated(self, current_time: float) -> None:
+        """
+        因单请求本身触及单卡物理 KV Cache 硬上限（max_kv_tokens）而提前截断完工，
+        对齐真实 vLLM 的 finish_reason="length" 行为，防止队列死锁或物理越界崩溃。
+        """
+        self.kv_truncated = True
+        self.mark_finished(current_time)
 
     def record_admission_failure(self) -> None:
         """记录该请求在阶段三接纳校验失败并退回等待队列的次数。"""
@@ -327,14 +336,13 @@ class Request:
         return self.first_token_time - self.arrive_time
 
     def get_e2e_tpot(self) -> Optional[float]:
-        """用户端感知 TPOT（含抢占二次排队与重算停顿）：(finish - first_token) / (L_out - 1)。"""
+        """用户端感知 TPOT（含抢占二次排队与重算停顿）：(finish - first_token) / (emitted_out - 1)。"""
         if self.finish_time is None or self.first_token_time is None:
             return None
-        if self.true_output_length <= 1:
+        total_out = self.get_emitted_output_tokens() if self.kv_truncated else self.true_output_length
+        if total_out <= 1:
             return 0.0
-        return max(self.finish_time - self.first_token_time, 0.0) / float(
-            self.true_output_length - 1
-        )
+        return max(self.finish_time - self.first_token_time, 0.0) / float(total_out - 1)
 
     def get_tpot(self) -> Optional[float]:
         """
@@ -344,9 +352,8 @@ class Request:
         """
         if self.finish_time is None or self.first_token_time is None:
             return None
-        pure_decode_steps = max(
-            (self.true_output_length - 1) - self.post_ft_recompute_emitted_tokens, 0
-        )
+        total_out = self.get_emitted_output_tokens() if self.kv_truncated else self.true_output_length
+        pure_decode_steps = max((total_out - 1) - self.post_ft_recompute_emitted_tokens, 0)
         if pure_decode_steps <= 0:
             return 0.0
         pure_decode_time = max(
@@ -370,7 +377,9 @@ class Request:
         return tpot <= self.tpot_slo_s
 
     def is_slo_met(self) -> Optional[bool]:
-        """综合软 SLO 达标：需同时满足 TTFT 与 TPOT 双重时延标准。"""
+        """综合软 SLO 达标：需同时满足未发生物理 KV 截断且 TTFT 与 TPOT 双重达标。"""
+        if self.kv_truncated:
+            return False
         ttft_ok = self.is_ttft_slo_met()
         tpot_ok = self.is_tpot_slo_met()
         if ttft_ok is None or tpot_ok is None:

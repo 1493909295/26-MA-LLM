@@ -164,6 +164,7 @@ class LLMInstance:
         self.total_busy_time_s: float = 0.0
         self.total_preemptions: int = 0
         self.total_recompute_tokens: int = 0
+        self.total_kv_truncations: int = 0
 
     def configure_kv_policy(
         self,
@@ -194,6 +195,7 @@ class LLMInstance:
         self.total_busy_time_s = 0.0
         self.total_preemptions = 0
         self.total_recompute_tokens = 0
+        self.total_kv_truncations = 0
 
     # ------------------------ 动态物理 KV 记账与预测准入 ------------------------
     def _recompute_physical_kv_bytes(self) -> None:
@@ -251,15 +253,28 @@ class LLMInstance:
         """
         基于预测值的入批基础资源校验（绝不读取 true_output_length）：
         1. 并发槽位上限校验；
-        2. 物理输入显存硬底线校验；
-        3. 空实例无死锁保证（只要物理输入能装下即可放行，确保 100% 请求必能完成）；
-        4. 非空实例下，若启用预测分位数准入，则校验在途与新请求的预测峰值和 <= total_kv * overcommit。
+        2. 单卡物理上下文硬上限校验（单条请求输入本身超过本卡最大 KV 容量则拒收）；
+        3. 空实例无死锁保证（只要单卡物理上装得下即可放行）；
+        4. 非空实例下，按 Chunked Prefill 首块物理 KV 校验硬底线与水位线保护；
+        5. 非空实例且启用预测分位数准入时，校验在途与新请求的预测峰值和 <= total_kv * overcommit。
         """
         self._sanitize_resource_usage()
         if len(self.running_queue) + 1 > self.max_batch_size:
             return False, "slot_full"
 
         req_input_kv = float(req.input_length) * self.kv_bytes_per_token
+        if req_input_kv > self.total_kv_bytes + self.RESOURCE_EPS:
+            return False, "kv_cache_exceeds_instance_capacity"
+
+        # 空卡无条件放行（只要单卡物理容量足以承载该请求输入，防止预测高估或水位线造成队列假死锁）
+        if self.running_queue.is_empty():
+            return True, "ok"
+
+        # Chunked Prefill 首块物理显存底线（兼顾带已有物理 KV 的预填充请求）
+        req_admit_kv = max(
+            req.get_physical_kv_bytes(self.kv_bytes_per_token),
+            float(min(self.prefill_chunk_size, req.remaining_prefill_tokens())) * self.kv_bytes_per_token,
+        )
         existing_step_kv = self._next_step_kv_delta_bytes()
         mid_iter_pending_kv = 0.0
         if self._locked_iter_plan is not None:
@@ -272,20 +287,16 @@ class LLMInstance:
                 )
             )
         if (
-            self.used_kv_bytes + req_input_kv + existing_step_kv + mid_iter_pending_kv
+            self.used_kv_bytes + req_admit_kv + existing_step_kv + mid_iter_pending_kv
             > self.total_kv_bytes + self.RESOURCE_EPS
         ):
             return False, "kv_cache_insufficient"
-
-        # 空卡必可放行（防止极端高估预测或水位线导致等待队列永久假死锁）
-        if self.running_queue.is_empty():
-            return True, "ok"
 
         # vLLM 风格入批物理 KV 水位线保护：非空卡预留少量空间给在途 Decode 增长，防止高频抢占抖动
         if self.kv_admission_watermark > 0.0:
             wm_limit = self.total_kv_bytes * (1.0 - self.kv_admission_watermark)
             if (
-                self.used_kv_bytes + req_input_kv + existing_step_kv + mid_iter_pending_kv
+                self.used_kv_bytes + req_admit_kv + existing_step_kv + mid_iter_pending_kv
                 > wm_limit + self.RESOURCE_EPS
             ):
                 return False, "kv_cache_watermark_insufficient"
@@ -586,6 +597,26 @@ class LLMInstance:
 
         return t_linear + t_attn_pre + t_attn_dec
 
+    def _finalize_kv_truncated_sole_request(self, finish_time: float) -> List[Request]:
+        """
+        当实例内仅剩最后 1 条在途请求（m == 1）且物理 KV 已耗尽无法继续推进下一步时，
+        按 vLLM finish_reason='length' 语义优雅截断完工并释放全部显存，彻底杜绝 RuntimeError 越界崩溃。
+        """
+        if len(self.running_queue) != 1:
+            return []
+        sole = self.running_queue.pop()
+        if sole is None:
+            return []
+        sole.mark_kv_truncated(finish_time)
+        self.completed_queue.push(sole)
+        self.total_kv_truncations += 1
+        self._recompute_physical_kv_bytes()
+        self._renormalize_prefill_weights()
+        self.iter_progress_time = 0.0
+        self._locked_iter_plan = None
+        self.schedule_version += 1
+        return [sole]
+
     def _finalize_completed_requests(self, finish_time: float) -> List[Request]:
         completed_now: List[Request] = []
         for req in self.running_queue.to_list():
@@ -611,17 +642,20 @@ class LLMInstance:
         phys_step_kv_bytes = float(m) * self.kv_bytes_per_token
         free_kv = max(self.total_kv_bytes - self.used_kv_bytes, 0.0)
 
-        # 若剩余物理显存不足以推进 1 步且有多条并发请求，立即抢占队尾请求
-        if free_kv + self.RESOURCE_EPS < phys_step_kv_bytes and m > 1:
-            preempted = self._preempt_until_next_step_fits(current_time)
-            return current_time, time_budget, [], preempted
+        # 若剩余物理显存不足以推进 1 步：多请求时抢占队尾，仅剩 1 条请求时触发物理上限截断完工
+        if free_kv + self.RESOURCE_EPS < phys_step_kv_bytes:
+            if m > 1:
+                preempted = self._preempt_until_next_step_fits(current_time)
+                return current_time, time_budget, [], preempted
+            truncated = self._finalize_kv_truncated_sole_request(current_time)
+            return current_time, time_budget, truncated, []
 
         min_rem_steps = min(r.remaining_decode_steps() for r in decode_reqs)
         total_cached = sum(r.input_length + r.decoded_tokens for r in decode_reqs)
         base_bytes, step_equiv_bytes = self._compute_pure_decode_equiv_bytes(m, total_cached)
         eff_bw = self.effective_bandwidth_bps
 
-        # 计算时间预算可推进步数 max_n 与物理显存可承载步数 n_kv_cap
+        # 计算时间预算可推进步数 max_n 与物理显存可承载步数 n_kv_cap（对 m == 1 同样严格生效）
         total_bytes_budget = (time_budget + self.TIME_EPS) * eff_bw
         a = 0.5 * step_equiv_bytes
         b = base_bytes - 0.5 * step_equiv_bytes
@@ -631,13 +665,10 @@ class LLMInstance:
         else:
             max_n = int(math.floor(total_bytes_budget / max(base_bytes, self.TIME_EPS)))
 
-        if m > 1:
-            n_kv_cap = int(
-                math.floor((free_kv + self.RESOURCE_EPS) / max(phys_step_kv_bytes, self.TIME_EPS))
-            )
-            steps = min(max(max_n, 0), min_rem_steps, max(n_kv_cap, 0))
-        else:
-            steps = min(max(max_n, 0), min_rem_steps)
+        n_kv_cap = int(
+            math.floor((free_kv + self.RESOURCE_EPS) / max(phys_step_kv_bytes, self.TIME_EPS))
+        )
+        steps = min(max(max_n, 0), min_rem_steps, max(n_kv_cap, 0))
 
         if steps > 0:
             used_bytes = steps * base_bytes + 0.5 * steps * (steps - 1) * step_equiv_bytes
@@ -650,12 +681,25 @@ class LLMInstance:
             self._recompute_physical_kv_bytes()
             completed = self._finalize_completed_requests(current_time)
             preempted = self._preempt_until_next_step_fits(current_time)
+            if (
+                len(self.running_queue) == 1
+                and max(self.total_kv_bytes - self.used_kv_bytes, 0.0) + self.RESOURCE_EPS
+                < self.kv_bytes_per_token
+            ):
+                completed.extend(self._finalize_kv_truncated_sole_request(current_time))
             if completed or preempted or time_budget <= self.TIME_EPS:
                 return current_time, time_budget, completed, preempted
 
         # 剩余不足一步的时间锁定为在途纯 Decode 迭代计划，杜绝后续半轮入批请求搭便车
         rem_decode = [r for r in self.running_queue if r.is_prefill_done() and r.remaining_decode_steps() > 0]
         if time_budget > self.TIME_EPS and rem_decode:
+            if (
+                len(rem_decode) == 1
+                and max(self.total_kv_bytes - self.used_kv_bytes, 0.0) + self.RESOURCE_EPS
+                < self.kv_bytes_per_token
+            ):
+                truncated = self._finalize_kv_truncated_sole_request(current_time)
+                return current_time, time_budget, truncated, []
             next_cached = sum(r.input_length + r.decoded_tokens for r in rem_decode)
             next_base_bytes, _ = self._compute_pure_decode_equiv_bytes(len(rem_decode), next_cached)
             next_step_dur = next_base_bytes / eff_bw
@@ -738,12 +782,25 @@ class LLMInstance:
                 self._recompute_physical_kv_bytes()
                 completed_all.extend(self._finalize_completed_requests(current_time))
                 preempted_all.extend(self._preempt_until_next_step_fits(current_time))
+                if (
+                    len(self.running_queue) == 1
+                    and self.used_kv_bytes + self._next_step_kv_delta_bytes()
+                    > self.total_kv_bytes + self.RESOURCE_EPS
+                ):
+                    completed_all.extend(self._finalize_kv_truncated_sole_request(current_time))
                 continue
 
             # 2. 全新迭代边界：先确保下一轮 KV 安全，再按动态 Token 预算或纯 Decode O(1) 推进
             pre_step_preempted = self._preempt_until_next_step_fits(current_time)
             if pre_step_preempted:
                 preempted_all.extend(pre_step_preempted)
+                continue
+            if (
+                len(self.running_queue) == 1
+                and self.used_kv_bytes + self._next_step_kv_delta_bytes()
+                > self.total_kv_bytes + self.RESOURCE_EPS
+            ):
+                completed_all.extend(self._finalize_kv_truncated_sole_request(current_time))
                 continue
 
             prefill_plan, decode_reqs = self._plan_next_iteration()
@@ -798,6 +855,12 @@ class LLMInstance:
             self._recompute_physical_kv_bytes()
             completed_all.extend(self._finalize_completed_requests(current_time))
             preempted_all.extend(self._preempt_until_next_step_fits(current_time))
+            if (
+                len(self.running_queue) == 1
+                and self.used_kv_bytes + self._next_step_kv_delta_bytes()
+                > self.total_kv_bytes + self.RESOURCE_EPS
+            ):
+                completed_all.extend(self._finalize_kv_truncated_sole_request(current_time))
 
         self.last_sync_time = target_time
         if self.running_queue.is_empty():
@@ -882,13 +945,12 @@ class LLMInstance:
             if prefill_done_now:
                 _sim_renorm_prefill()
             sim_used_kv += float(delta_tokens) * self.kv_bytes_per_token
-            if len(states) > 1:
-                next_delta = _sim_next_step_delta_tokens()
-                if (
-                    sim_used_kv + float(next_delta) * self.kv_bytes_per_token
-                    > self.total_kv_bytes + self.RESOURCE_EPS
-                ):
-                    return sim_time
+            next_delta = _sim_next_step_delta_tokens()
+            if (
+                sim_used_kv + float(next_delta) * self.kv_bytes_per_token
+                > self.total_kv_bytes + self.RESOURCE_EPS
+            ):
+                return sim_time
 
         while states:
             m = len(states)
@@ -902,13 +964,12 @@ class LLMInstance:
 
                 phys_step_kv = float(m) * self.kv_bytes_per_token
                 free_kv = max(self.total_kv_bytes - sim_used_kv, 0.0)
-                if m > 1:
-                    n_kv_cap = int(
-                        math.floor((free_kv + self.RESOURCE_EPS) / max(phys_step_kv, self.TIME_EPS))
-                    )
-                    target_steps = min(min_rem, max(n_kv_cap, 1))
-                else:
-                    target_steps = min_rem
+                if free_kv + self.RESOURCE_EPS < phys_step_kv:
+                    return sim_time
+                n_kv_cap = int(
+                    math.floor((free_kv + self.RESOURCE_EPS) / max(phys_step_kv, self.TIME_EPS))
+                )
+                target_steps = min(min_rem, max(n_kv_cap, 1))
 
                 total_cached = sum(s[1] + s[3] for s in states)
                 base_bytes, step_equiv_bytes = self._compute_pure_decode_equiv_bytes(m, total_cached)
@@ -956,14 +1017,13 @@ class LLMInstance:
 
             delta_tokens = sum(chunks) + len(decode_indices)
             sim_used_kv += float(delta_tokens) * self.kv_bytes_per_token
-            # 检查下轮迭代是否将触发 OOM 抢占（若是，则 sim_time 即为抢占触发时刻）
-            if m > 1:
-                next_delta_tokens = _sim_next_step_delta_tokens()
-                if (
-                    sim_used_kv + float(next_delta_tokens) * self.kv_bytes_per_token
-                    > self.total_kv_bytes + self.RESOURCE_EPS
-                ):
-                    return sim_time
+            # 检查下轮迭代是否将触发 OOM 抢占（m > 1）或单请求物理截断（m == 1）
+            next_delta_tokens = _sim_next_step_delta_tokens()
+            if (
+                sim_used_kv + float(next_delta_tokens) * self.kv_bytes_per_token
+                > self.total_kv_bytes + self.RESOURCE_EPS
+            ):
+                return sim_time
 
         return None
 
@@ -1029,6 +1089,7 @@ class LLMInstance:
             "effective_tflops": self.effective_flops / 1e12,
             "effective_bw_gbps": self.effective_bandwidth_bps / 1e9,
             "preemptions": float(self.total_preemptions),
+            "kv_truncations": float(self.total_kv_truncations),
         }
 
     def print_instance_details(self) -> None:

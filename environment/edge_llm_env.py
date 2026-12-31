@@ -346,6 +346,7 @@ class EdgeLLMEnv(AECEnv):
                 "ttft_overage": float(req.get_ttft_overage_ratio()),
                 "tpot_overage": float(req.get_tpot_overage_ratio()),
                 "preemption_count": int(req.preemption_count),
+                "kv_truncated": bool(req.kv_truncated),
                 "routing_hop_count": int(req.routing_hop_count),
                 "cumulative_transfer_latency_s": float(req.cumulative_transfer_latency_s),
             }
@@ -507,6 +508,7 @@ class EdgeLLMEnv(AECEnv):
 
         admitted_count = 0
         failed_in_round: Set[str] = set()
+        max_node_kv_tokens = max((inst.max_kv_tokens for inst in node.instance_list), default=0)
 
         while not node.waiting_queue.is_empty():
             ranked_candidates = self.queue_ranker(node, self.current_time)
@@ -516,6 +518,14 @@ class EdgeLLMEnv(AECEnv):
             )
             if next_req is None:
                 break
+
+            # 全节点不可容纳死锁熔断：若单条输入本身超出本节点所有实例的物理 KV 上限，优雅截断终结防永久死锁
+            if max_node_kv_tokens > 0 and next_req.input_length > max_node_kv_tokens:
+                node.remove_waiting_request(next_req.request_id)
+                next_req.mark_kv_truncated(self.current_time)
+                node.record_completed_requests([next_req])
+                self._notify_completed_requests(node_id, [next_req])
+                continue
 
             inst_id, alpha = self.instance_selector(node, next_req, self.current_time)
             success, _, _ = self.try_admit_request(node, next_req, inst_id, alpha)
@@ -876,6 +886,7 @@ class EdgeLLMEnv(AECEnv):
 
         total_preemptions = sum(r.preemption_count for r in self.requests)
         preempted_reqs = sum(1 for r in self.requests if r.preemption_count > 0)
+        total_kv_truncations = sum(1 for r in self.requests if r.kv_truncated)
         sim_duration = max(float(self.current_time), 1e-6)
 
         return {
@@ -906,6 +917,7 @@ class EdgeLLMEnv(AECEnv):
             "avg_routing_hops": float(np.mean(hops)) if hops else 0.0,
             "total_admission_failures": self.total_admission_failures,
             "total_preemptions": int(total_preemptions),
+            "total_kv_truncations": int(total_kv_truncations),
             "preempted_request_rate": (
                 preempted_reqs / float(total_reqs) if total_reqs > 0 else 0.0
             ),
