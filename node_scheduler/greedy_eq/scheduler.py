@@ -33,8 +33,8 @@ class GreedyEqScheduler:
     """
     GreedyEq 节点内调度器：
     1. 优先将请求放入当前服务能力最大的可容纳实例；
-    2. 按 alpha = 1 / (n_s + 1) 分配算力份额，配合 LLMInstance 权重更新实现：
-       新请求入批或旧请求退出后，实例内全部请求始终严格均分算力。
+    2. 按活跃 Prefill 请求数传入 alpha = 1 / (|P_r| + 1)，配合 LLMInstance 工作守恒水填充分配：
+       无竞争时满额执行，多 Prefill 竞争时公平分摊总预算且自动回收短请求余量。
     """
 
     def __init__(
@@ -53,7 +53,7 @@ class GreedyEqScheduler:
     def select_instance(
         self, node: EdgeNode, req: Request, current_time: float
     ) -> Tuple[str, float]:
-        """为待调度请求选择最大服务能力实例，并给出实现均分算力的份额 alpha = 1 / (n + 1)。"""
+        """为待调度请求选择最大服务能力实例，并在活跃 Prefill 请求间公平分配预算份额。"""
         _ = current_time
         instances = node.instance_list
         if not instances:
@@ -81,8 +81,9 @@ class GreedyEqScheduler:
             ),
         )
 
-        # 设原有 n 条在途请求权重均为 1/n，传入 alpha = 1/(n+1) 后全部 n+1 条请求严格均分为 1/(n+1)
-        equal_alpha = 1.0 / float(len(best_inst.running_queue) + 1)
+        # 仅在当前实例活跃 Prefill 请求间均分单轮 Prefill Token 总预算（无竞争时为 1.0 满额执行）
+        active_prefill = sum(1 for r in best_inst.running_queue if not r.is_prefill_done())
+        equal_alpha = 1.0 / float(active_prefill + 1)
         return best_inst.instance_id, equal_alpha
 
     def bind_to_env(

@@ -12,8 +12,8 @@ class VLLMNativeScheduler:
     1. 队列排序：默认采用原生 vLLM 的 FCFS（OOM 抢占回队请求由 EdgeNode 自动插回队首优先恢复）；
     2. 实例选择（Least-Loaded）：在当前物理可容纳实例中，优先选择并发槽位利用率最低、
        其次剩余物理 KV Cache 最大的单卡 vLLM 实例；
-    3. 算力份额：传入 alpha = 1 / (n_s + 1)，使实例内全部活跃 Prefill 请求严格均分算力，
-       模拟标准 vLLM 连续批处理的等权切块执行；
+    3. 算力份额：按当前活跃 Prefill 请求数传入 alpha = 1 / (|P_r| + 1)，配合实例内工作守恒
+       水填充预算分配（短请求余量自动回流），模拟标准 vLLM 连续批处理的无空转公平切块执行；
     4. 准入机制：配合 config.KV_ADMISSION_QUANTILE = "none"，仅做槽位与物理输入显存检查，
        动态增长 KV 并在真实物理溢出时触发 LIFO 抢占重算。
     """
@@ -21,7 +21,7 @@ class VLLMNativeScheduler:
     def select_instance(
         self, node: EdgeNode, req: Request, current_time: float
     ) -> Tuple[str, float]:
-        """选择当前负载最轻的可容纳 vLLM 实例，并给出严格均分算力的份额 alpha = 1 / (n + 1)。"""
+        """选择当前负载最轻的可容纳 vLLM 实例，并在活跃 Prefill 请求间公平分配预算份额。"""
         _ = current_time
         instances = node.instance_list
         if not instances:
@@ -38,7 +38,8 @@ class VLLMNativeScheduler:
                 -inst.get_available_kv_bytes(),
             ),
         )
-        equal_alpha = 1.0 / float(len(best_inst.running_queue) + 1)
+        active_prefill = sum(1 for r in best_inst.running_queue if not r.is_prefill_done())
+        equal_alpha = 1.0 / float(active_prefill + 1)
         return best_inst.instance_id, equal_alpha
 
     def bind_to_env(

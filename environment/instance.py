@@ -23,6 +23,7 @@ class LLMInstance:
         gpu_spec: Optional[Dict[str, float]] = None,
         model_config: Optional[Dict[str, float]] = None,
         prefill_chunk_size: Optional[int] = None,
+        min_prefill_chunk_size: Optional[int] = None,
         kv_admission_quantile: Optional[str] = None,
         kv_overcommit_ratio: Optional[float] = None,
         kv_admission_watermark: Optional[float] = None,
@@ -42,9 +43,16 @@ class LLMInstance:
         self.model_config: Dict[str, float] = dict(
             conf.MODEL_CONFIG if model_config is None else model_config
         )
-        self.prefill_chunk_size: int = int(
-            conf.PREFILL_CHUNK_SIZE if prefill_chunk_size is None else prefill_chunk_size
+        self.prefill_chunk_size: int = max(
+            int(conf.PREFILL_CHUNK_SIZE if prefill_chunk_size is None else prefill_chunk_size),
+            1,
         )
+        raw_min_chunk = (
+            getattr(conf, "MIN_PREFILL_CHUNK_SIZE", 32)
+            if min_prefill_chunk_size is None
+            else min_prefill_chunk_size
+        )
+        self.min_prefill_chunk_size: int = min(max(int(raw_min_chunk), 1), self.prefill_chunk_size)
         self.kv_admission_quantile: str = str(
             getattr(conf, "KV_ADMISSION_QUANTILE", "none")
             if kv_admission_quantile is None
@@ -141,9 +149,13 @@ class LLMInstance:
         self.completed_queue = RequestQueue()
         self.used_kv_bytes: float = 0.0
 
-        # 事件驱动同步状态：iter_progress_time 记录当前未结束迭代已推进的时间
+        # 动态 Token 预算配额状态：活跃 Prefill 权重之和 + 解码保护留白权重 prefill_slack_weight == 1.0
+        self.prefill_slack_weight: float = 1.0
+
+        # 事件驱动同步状态：iter_progress_time 记录在途迭代已推进时长，_locked_iter_plan 锁定已发车迭代计划
         self.last_sync_time: float = 0.0
         self.iter_progress_time: float = 0.0
+        self._locked_iter_plan: Optional[Tuple[Dict[str, int], List[str], float]] = None
         self.schedule_version: int = 0
 
         # 统计指标
@@ -172,8 +184,10 @@ class LLMInstance:
         self.running_queue.clear()
         self.completed_queue.clear()
         self.used_kv_bytes = 0.0
+        self.prefill_slack_weight = 1.0
         self.last_sync_time = 0.0
         self.iter_progress_time = 0.0
+        self._locked_iter_plan = None
         self.schedule_version = 0
         self.total_prefill_tokens_processed = 0
         self.total_decode_tokens_processed = 0
@@ -247,7 +261,20 @@ class LLMInstance:
 
         req_input_kv = float(req.input_length) * self.kv_bytes_per_token
         existing_step_kv = self._next_step_kv_delta_bytes()
-        if self.used_kv_bytes + req_input_kv + existing_step_kv > self.total_kv_bytes + self.RESOURCE_EPS:
+        mid_iter_pending_kv = 0.0
+        if self._locked_iter_plan is not None:
+            locked_prefill_map = self._locked_iter_plan[0]
+            mid_iter_pending_kv = self.kv_bytes_per_token * float(
+                sum(
+                    min(self.min_prefill_chunk_size, r.remaining_prefill_tokens())
+                    for r in self.running_queue
+                    if not r.is_prefill_done() and r.request_id not in locked_prefill_map
+                )
+            )
+        if (
+            self.used_kv_bytes + req_input_kv + existing_step_kv + mid_iter_pending_kv
+            > self.total_kv_bytes + self.RESOURCE_EPS
+        ):
             return False, "kv_cache_insufficient"
 
         # 空卡必可放行（防止极端高估预测或水位线导致等待队列永久假死锁）
@@ -257,7 +284,10 @@ class LLMInstance:
         # vLLM 风格入批物理 KV 水位线保护：非空卡预留少量空间给在途 Decode 增长，防止高频抢占抖动
         if self.kv_admission_watermark > 0.0:
             wm_limit = self.total_kv_bytes * (1.0 - self.kv_admission_watermark)
-            if self.used_kv_bytes + req_input_kv + existing_step_kv > wm_limit + self.RESOURCE_EPS:
+            if (
+                self.used_kv_bytes + req_input_kv + existing_step_kv + mid_iter_pending_kv
+                > wm_limit + self.RESOURCE_EPS
+            ):
                 return False, "kv_cache_watermark_insufficient"
 
         if self.kv_admission_quantile != "none":
@@ -274,12 +304,25 @@ class LLMInstance:
     # ------------------------ 物理显存 OOM 抢占重算（vLLM LIFO） ------------------------
     def _next_step_kv_delta_bytes(self) -> float:
         """计算当前运行队列推进下一轮迭代需要新增的物理 KV 字节数。"""
-        delta_tokens = 0
-        for req in self.running_queue:
-            if not req.is_prefill_done():
-                delta_tokens += min(self.prefill_chunk_size, req.remaining_prefill_tokens())
-            elif req.remaining_decode_steps() > 0:
-                delta_tokens += 1
+        if self._locked_iter_plan is not None:
+            prefill_chunks_by_id, decode_ids, _ = self._locked_iter_plan
+            decode_id_set = set(decode_ids)
+            delta_tokens = 0
+            for req in self.running_queue:
+                if req.request_id in prefill_chunks_by_id and not req.is_prefill_done():
+                    delta_tokens += min(
+                        prefill_chunks_by_id[req.request_id], req.remaining_prefill_tokens()
+                    )
+                elif (
+                    req.request_id in decode_id_set
+                    and req.is_prefill_done()
+                    and req.remaining_decode_steps() > 0
+                ):
+                    delta_tokens += 1
+            return float(delta_tokens) * self.kv_bytes_per_token
+
+        prefill_plan, decode_reqs = self._plan_next_iteration()
+        delta_tokens = sum(chunk for _, chunk in prefill_plan) + len(decode_reqs)
         return float(delta_tokens) * self.kv_bytes_per_token
 
     def _preempt_until_next_step_fits(self, current_time: float) -> List[Request]:
@@ -301,82 +344,241 @@ class LLMInstance:
             self.total_preemptions += 1
             self.total_recompute_tokens += wasted
             self._recompute_physical_kv_bytes()
-            self._renormalize_running_weights()
+            self._renormalize_prefill_weights()
             self.iter_progress_time = 0.0
+            self._locked_iter_plan = None
             self.schedule_version += 1
             preempted.append(victim)
 
         return preempted
 
-    # ------------------------ 连续批处理物理计算 ------------------------
+    # ------------------------ 动态 Token 预算配额与算子级 Roofline 物理计算 ------------------------
+    def _normalize_prefill_weight_values(
+        self, raw_weights: List[float], raw_slack: float
+    ) -> Tuple[List[float], float]:
+        """在活跃 Prefill 请求与解码保护留白份额之间执行带下界保护的归一化。"""
+        m_p = len(raw_weights)
+        if m_p == 0:
+            return [], 1.0
+        cfg_min_w = max(float(getattr(conf, "MIN_COMPUTE_SHARE", 0.03)), 1e-6)
+        min_w = min(cfg_min_w, 1.0 / float(m_p))
+        slack_w = max(float(raw_slack), 0.0)
+        pos_weights = [max(float(w), 0.0) for w in raw_weights]
+        total_w = sum(pos_weights) + slack_w
+        if total_w <= 0.0:
+            uniform_w = 1.0 / float(m_p)
+            return [uniform_w for _ in range(m_p)], 0.0
+
+        floored = [max(w / total_w, min_w) for w in pos_weights]
+        norm_slack = slack_w / total_w
+        denom = sum(floored) + norm_slack
+        return [w / denom for w in floored], norm_slack / denom
+
+    def _renormalize_prefill_weights(self) -> None:
+        """仅对活跃 Prefill 请求与留白份额维护权重和 = 1.0；已进入 Decode 的请求立即释放 Prefill 配额。"""
+        prefill_reqs: List[Request] = []
+        for req in self.running_queue:
+            if not req.is_prefill_done():
+                prefill_reqs.append(req)
+            else:
+                req.compute_weight = 0.0
+
+        if not prefill_reqs:
+            self.prefill_slack_weight = 1.0
+            return
+
+        norm_w, norm_slack = self._normalize_prefill_weight_values(
+            [r.compute_weight for r in prefill_reqs], self.prefill_slack_weight
+        )
+        for req, w in zip(prefill_reqs, norm_w):
+            req.compute_weight = w
+        self.prefill_slack_weight = norm_slack
+
+    def _allocate_prefill_chunks(
+        self, rem_and_weights: List[Tuple[int, float]]
+    ) -> List[int]:
+        """
+        工作守恒水填充（Water-Filling）分配单轮活跃 Prefill 分块 token 数 q_i^r：
+        - 活跃总预算 B_active = min(B_max, max(m_p * q_min, round(B_max * sum(w_i))))，
+          完整保留 prefill_slack_weight 的解码保护留白语义；
+        - 先为每条请求分配保底粒度 min(rem_i, eff_min)，再将剩余预算按权重 w_i 比例水填充；
+        - 短请求未用完的配额自动回流重分配给同批其余未饱和 Prefill 请求，杜绝配额空转浪费。
+        """
+        m_p = len(rem_and_weights)
+        if m_p == 0:
+            return []
+
+        budget = self.prefill_chunk_size
+        rems = [max(int(rem_tok), 1) for rem_tok, _ in rem_and_weights]
+        weights = [max(float(weight), 0.0) for _, weight in rem_and_weights]
+        eff_min = max(1, min(self.min_prefill_chunk_size, max(budget // m_p, 1)))
+
+        # 活跃总预算遵循 sum(w_i) = 1 - slack，兼顾多请求水填充与单请求解码保护留白
+        active_w_sum = min(max(sum(weights), 0.0), 1.0)
+        cap = max(budget, m_p)
+        active_budget = min(
+            cap,
+            max(m_p * eff_min, int(round(active_w_sum * float(budget)))),
+        )
+
+        # 快速路径：所有活跃 Prefill 剩余总 token 不超过本轮活跃预算，直接一次性全部吃满
+        if sum(rems) <= active_budget:
+            return rems
+
+        # 第 1 步：保底分配 min(rem_i, eff_min)，确保无请求饿死
+        alloc = [min(r, eff_min) for r in rems]
+        rem_budget = active_budget - sum(alloc)
+        if rem_budget <= 0:
+            # 极端情况（budget < m_p 等）回退裁剪至 cap
+            excess = sum(alloc) - cap
+            while excess > 0:
+                best_idx = max(range(m_p), key=lambda i: alloc[i])
+                if alloc[best_idx] <= 1:
+                    break
+                alloc[best_idx] -= 1
+                excess -= 1
+            return alloc
+
+        # 第 2 步：对剩余预算按权重比例执行工作守恒水填充，短请求饱和后余量自动回流
+        active = [idx for idx in range(m_p) if alloc[idx] < rems[idx]]
+        while rem_budget > 0 and active:
+            w_sum = sum(weights[i] for i in active)
+            if w_sum <= 0.0:
+                norm_w = {i: 1.0 / float(len(active)) for i in active}
+            else:
+                norm_w = {i: weights[i] / w_sum for i in active}
+
+            used = 0
+            next_active: List[int] = []
+            for i in active:
+                left_cap = rems[i] - alloc[i]
+                give = int(math.floor(rem_budget * norm_w[i]))
+                if give >= left_cap:
+                    alloc[i] += left_cap
+                    used += left_cap
+                else:
+                    alloc[i] += give
+                    used += give
+                    next_active.append(i)
+
+            rem_budget -= used
+            if used == 0:
+                # 剩余零头 token (< len(active)) 按最大小数余量优先、权重次之确定性补齐
+                order = sorted(
+                    active,
+                    key=lambda i: (
+                        -(rem_budget * norm_w[i] - math.floor(rem_budget * norm_w[i])),
+                        -norm_w[i],
+                        i,
+                    ),
+                )
+                for i in order:
+                    if rem_budget <= 0:
+                        break
+                    if alloc[i] < rems[i]:
+                        alloc[i] += 1
+                        rem_budget -= 1
+                break
+            active = next_active
+
+        return alloc
+
+    def _plan_next_iteration(self) -> Tuple[List[Tuple[Request, int]], List[Request]]:
+        """规划下一轮全新迭代的活跃 Prefill 分块列表与活跃 Decode 请求列表。"""
+        prefill_reqs: List[Request] = []
+        decode_reqs: List[Request] = []
+        for req in self.running_queue:
+            if not req.is_prefill_done():
+                prefill_reqs.append(req)
+            elif req.remaining_decode_steps() > 0:
+                decode_reqs.append(req)
+
+        if not prefill_reqs:
+            return [], decode_reqs
+
+        chunks = self._allocate_prefill_chunks(
+            [(r.remaining_prefill_tokens(), r.compute_weight) for r in prefill_reqs]
+        )
+        return list(zip(prefill_reqs, chunks)), decode_reqs
+
     def calc_prefill_flops(self, prefix_len: int) -> float:
-        """计算长度 x 的输入前缀累计近似计算量 G(x) = 2Px + 4 n_L d_h n_h x^2。"""
+        """计算长度 x 的输入前缀累计近似因果计算量 G(x) = 2Px + 2 n_L d_h n_h x^2。"""
         x = float(max(prefix_len, 0))
         return 2.0 * self.total_params * x + (
-            4.0 * self.num_layers * self.head_dim * self.num_q_heads * (x * x)
+            2.0 * self.num_layers * self.head_dim * self.num_q_heads * (x * x)
         )
+
+    def _compute_pure_decode_equiv_bytes(
+        self, num_decode_reqs: int, total_cached_tokens: int
+    ) -> Tuple[float, float]:
+        """
+        将纯 Decode 单步耗时折算为等效带宽字节数 (base_equiv_bytes, step_delta_equiv_bytes)：
+        与算子级两阶段 Roofline 在 Q_r = 0 时严格一致，同时支撑 O(1) 等差数列多步解析跳跃。
+        """
+        eff_flops = self.effective_flops
+        eff_bw = self.effective_bandwidth_bps
+        m_f = float(num_decode_reqs)
+
+        linear_equiv_bytes = max(
+            self.weight_memory_bytes,
+            (2.0 * self.total_params * m_f / eff_flops) * eff_bw,
+        )
+        per_tok_attn_equiv_bytes = max(
+            self.kv_bytes_per_token,
+            (4.0 * self.num_layers * self.head_dim * self.num_q_heads / eff_flops) * eff_bw,
+        )
+        base_bytes = linear_equiv_bytes + per_tok_attn_equiv_bytes * float(total_cached_tokens)
+        step_kv_bytes = m_f * per_tok_attn_equiv_bytes
+        return base_bytes, step_kv_bytes
 
     def _compute_iteration_duration_for_states(
         self,
-        prefill_items: List[Tuple[int, int, float]],
+        prefill_chunks: List[Tuple[int, int]],
         decode_cached_tokens: List[int],
     ) -> float:
         """
-        根据修正后的物理模型计算单轮混合批处理耗时 T_r = max(Prefill, Decode)：
-        - prefill_items: [(prefilled_tokens, chunk_tokens, weight), ...]
+        工作守恒的算子级两阶段串行 Roofline 单轮融合批处理耗时模型：
+        1. 融合线性层与 FFN (GEMM)：批内全部 (Q_r + m_r) 个 token 共享单次模型权重读取；
+        2. 注意力阶段：因果掩码 Prefill 自注意力耗时 + Decode PagedAttention 历史 KV 访存耗时。
+        - prefill_chunks: [(prefilled_tokens, chunk_tokens), ...]
         - decode_cached_tokens: [L_in + g_ir, ...]
         """
-        max_prefill_t = 0.0
-        if prefill_items:
-            total_p_weight = sum(item[2] for item in prefill_items)
-            if total_p_weight <= 0.0:
-                total_p_weight = float(len(prefill_items))
-                shares = [1.0 / total_p_weight for _ in prefill_items]
-            else:
-                shares = [item[2] / total_p_weight for item in prefill_items]
+        if not prefill_chunks and not decode_cached_tokens:
+            return 0.0
 
-            for (done_tok, chunk_tok, _), share in zip(prefill_items, shares):
-                delta_flops = self.calc_prefill_flops(done_tok + chunk_tok) - self.calc_prefill_flops(
-                    done_tok
-                )
-                t_pre = delta_flops / max(share * self.effective_flops, self.TIME_EPS)
-                if t_pre > max_prefill_t:
-                    max_prefill_t = t_pre
+        eff_flops = self.effective_flops
+        eff_bw = self.effective_bandwidth_bps
 
-        decode_t = 0.0
+        # 阶段 1：融合线性投影与 FFN GEMM（100% 工作守恒，受单次权重读取带宽下界约束）
+        total_prefill_tok = sum(chunk_tok for _, chunk_tok in prefill_chunks)
+        total_linear_tok = float(total_prefill_tok + len(decode_cached_tokens))
+        linear_flops = 2.0 * self.total_params * total_linear_tok
+        t_linear = max(linear_flops / eff_flops, self.weight_memory_bytes / eff_bw)
+
+        # 阶段 2a：因果掩码 Prefill 自注意力（计算量 2 n_L d_h n_h ((p+q)^2 - p^2)，读写前缀与新分块 KV）
+        t_attn_pre = 0.0
+        if prefill_chunks:
+            attn_coeff = 2.0 * self.num_layers * self.head_dim * self.num_q_heads
+            attn_pre_flops = attn_coeff * sum(
+                float((done_tok + chunk_tok) ** 2 - done_tok ** 2)
+                for done_tok, chunk_tok in prefill_chunks
+            )
+            attn_pre_kv_bytes = self.kv_bytes_per_token * float(
+               sum(done_tok + chunk_tok for done_tok, chunk_tok in prefill_chunks)
+            )
+            t_attn_pre = max(attn_pre_flops / eff_flops, attn_pre_kv_bytes / eff_bw)
+
+        # 阶段 2b：Decode PagedAttention（读取全部在途 Decode 请求的历史缓存 KV）
+        t_attn_dec = 0.0
         if decode_cached_tokens:
-            kv_read_bytes = self.kv_bytes_per_token * float(sum(decode_cached_tokens))
-            decode_t = (self.weight_memory_bytes + kv_read_bytes) / self.effective_bandwidth_bps
+            total_cached = float(sum(decode_cached_tokens))
+            attn_dec_flops = (
+                4.0 * self.num_layers * self.head_dim * self.num_q_heads * total_cached
+            )
+            attn_dec_kv_bytes = self.kv_bytes_per_token * total_cached
+            t_attn_dec = max(attn_dec_flops / eff_flops, attn_dec_kv_bytes / eff_bw)
 
-        return max(max_prefill_t, decode_t)
-
-    def _compute_current_iteration_duration(self) -> float:
-        prefill_items: List[Tuple[int, int, float]] = []
-        decode_cached_tokens: List[int] = []
-        for req in self.running_queue:
-            if not req.is_prefill_done():
-                chunk = min(self.prefill_chunk_size, req.remaining_prefill_tokens())
-                prefill_items.append((req.prefilled_tokens, chunk, max(req.compute_weight, 1e-9)))
-            elif req.remaining_decode_steps() > 0:
-                decode_cached_tokens.append(req.input_length + req.decoded_tokens)
-        return self._compute_iteration_duration_for_states(prefill_items, decode_cached_tokens)
-
-    def _renormalize_running_weights(self) -> None:
-        reqs = self.running_queue.to_list()
-        if not reqs:
-            return
-        min_w = max(float(getattr(conf, "MIN_COMPUTE_SHARE", 1e-3)), 1e-6)
-        total_w = sum(max(r.compute_weight, 0.0) for r in reqs)
-        if total_w <= 0.0:
-            uniform_w = 1.0 / float(len(reqs))
-            for r in reqs:
-                r.compute_weight = uniform_w
-        else:
-            # 防止大并发槽位下连续接纳导致旧请求权重按 (1-alpha)^k 指数下溢至 1e-9 引发假饿死
-            floored = [max(max(r.compute_weight, 0.0) / total_w, min_w) for r in reqs]
-            floored_sum = sum(floored)
-            for r, w in zip(reqs, floored):
-                r.compute_weight = w / floored_sum
+        return t_linear + t_attn_pre + t_attn_dec
 
     def _finalize_completed_requests(self, finish_time: float) -> List[Request]:
         completed_now: List[Request] = []
@@ -388,7 +590,7 @@ class LLMInstance:
                 completed_now.append(req)
         if completed_now:
             self._recompute_physical_kv_bytes()
-            self._renormalize_running_weights()
+            self._renormalize_prefill_weights()
             self.schedule_version += 1
         return completed_now
 
@@ -396,46 +598,27 @@ class LLMInstance:
         self, decode_reqs: List[Request], time_budget: float, current_time: float
     ) -> Tuple[float, float, List[Request], List[Request]]:
         """
-        当批内无 Prefill 请求时，用等差数列解析公式 O(1) 推进多步 Decode，
+        当批内无 Prefill 请求且处于全新迭代边界时，用等差数列解析公式 O(1) 推进多步 Decode，
         同时受物理 KV Cache 剩余容量上限 n_kv_cap 约束，到达溢出临界点精确触发抢占。
         """
         m = len(decode_reqs)
-        step_kv_bytes = float(m) * self.kv_bytes_per_token
+        phys_step_kv_bytes = float(m) * self.kv_bytes_per_token
         free_kv = max(self.total_kv_bytes - self.used_kv_bytes, 0.0)
 
         # 若剩余物理显存不足以推进 1 步且有多条并发请求，立即抢占队尾请求
-        if free_kv + self.RESOURCE_EPS < step_kv_bytes and m > 1:
+        if free_kv + self.RESOURCE_EPS < phys_step_kv_bytes and m > 1:
             preempted = self._preempt_until_next_step_fits(current_time)
             return current_time, time_budget, [], preempted
 
         min_rem_steps = min(r.remaining_decode_steps() for r in decode_reqs)
-        base_bytes = self.weight_memory_bytes + self.kv_bytes_per_token * float(
-            sum(r.input_length + r.decoded_tokens for r in decode_reqs)
-        )
+        total_cached = sum(r.input_length + r.decoded_tokens for r in decode_reqs)
+        base_bytes, step_equiv_bytes = self._compute_pure_decode_equiv_bytes(m, total_cached)
         eff_bw = self.effective_bandwidth_bps
-
-        # 若当前迭代已有残余推进时间，先补齐当前这一步
-        if self.iter_progress_time > self.TIME_EPS:
-            first_step_dur = base_bytes / eff_bw
-            need = max(first_step_dur - self.iter_progress_time, 0.0)
-            if time_budget + self.TIME_EPS < need:
-                self.iter_progress_time += time_budget
-                return current_time + time_budget, 0.0, [], []
-            current_time += need
-            time_budget = max(time_budget - need, 0.0)
-            self.iter_progress_time = 0.0
-            for r in decode_reqs:
-                r.decoded_tokens += 1
-            self.total_decode_tokens_processed += m
-            self._recompute_physical_kv_bytes()
-            completed = self._finalize_completed_requests(current_time)
-            preempted = self._preempt_until_next_step_fits(current_time)
-            return current_time, time_budget, completed, preempted
 
         # 计算时间预算可推进步数 max_n 与物理显存可承载步数 n_kv_cap
         total_bytes_budget = (time_budget + self.TIME_EPS) * eff_bw
-        a = 0.5 * step_kv_bytes
-        b = base_bytes - 0.5 * step_kv_bytes
+        a = 0.5 * step_equiv_bytes
+        b = base_bytes - 0.5 * step_equiv_bytes
         if a > 0.0:
             disc = max(b * b + 4.0 * a * total_bytes_budget, 0.0)
             max_n = int(math.floor((-b + math.sqrt(disc)) / (2.0 * a)))
@@ -443,13 +626,15 @@ class LLMInstance:
             max_n = int(math.floor(total_bytes_budget / max(base_bytes, self.TIME_EPS)))
 
         if m > 1:
-            n_kv_cap = int(math.floor((free_kv + self.RESOURCE_EPS) / max(step_kv_bytes, self.TIME_EPS)))
+            n_kv_cap = int(
+                math.floor((free_kv + self.RESOURCE_EPS) / max(phys_step_kv_bytes, self.TIME_EPS))
+            )
             steps = min(max(max_n, 0), min_rem_steps, max(n_kv_cap, 0))
         else:
             steps = min(max(max_n, 0), min_rem_steps)
 
         if steps > 0:
-            used_bytes = steps * base_bytes + 0.5 * steps * (steps - 1) * step_kv_bytes
+            used_bytes = steps * base_bytes + 0.5 * steps * (steps - 1) * step_equiv_bytes
             used_time = used_bytes / eff_bw
             current_time += used_time
             time_budget = max(time_budget - used_time, 0.0)
@@ -462,9 +647,17 @@ class LLMInstance:
             if completed or preempted or time_budget <= self.TIME_EPS:
                 return current_time, time_budget, completed, preempted
 
-        # 剩余不足一步的时间记录到 iter_progress_time
-        self.iter_progress_time += time_budget
-        return current_time + time_budget, 0.0, [], []
+        # 剩余不足一步的时间锁定为在途纯 Decode 迭代计划，杜绝后续半轮入批请求搭便车
+        rem_decode = [r for r in self.running_queue if r.is_prefill_done() and r.remaining_decode_steps() > 0]
+        if time_budget > self.TIME_EPS and rem_decode:
+            next_cached = sum(r.input_length + r.decoded_tokens for r in rem_decode)
+            next_base_bytes, _ = self._compute_pure_decode_equiv_bytes(len(rem_decode), next_cached)
+            next_step_dur = next_base_bytes / eff_bw
+            self.iter_progress_time = time_budget
+            self._locked_iter_plan = ({}, [r.request_id for r in rem_decode], next_step_dur)
+            return current_time + time_budget, 0.0, [], []
+
+        return current_time, 0.0, [], []
 
     def sync_to(self, target_time: float) -> Tuple[List[Request], List[Request]]:
         """
@@ -484,6 +677,7 @@ class LLMInstance:
         if self.running_queue.is_empty():
             self.last_sync_time = target_time
             self.iter_progress_time = 0.0
+            self._locked_iter_plan = None
             return [], []
 
         completed_all: List[Request] = []
@@ -495,51 +689,106 @@ class LLMInstance:
         preempted_all.extend(self._preempt_until_next_step_fits(current_time))
 
         while time_budget > self.TIME_EPS and not self.running_queue.is_empty():
-            active_reqs = self.running_queue.to_list()
-            has_prefill = any(not r.is_prefill_done() for r in active_reqs)
+            # 1. 若存在已发车但尚未走完的锁定迭代，优先跑完该轮（中途新接纳请求在下一迭代边界参批）
+            if self._locked_iter_plan is not None:
+                prefill_chunks_by_id, decode_ids, locked_dur = self._locked_iter_plan
+                need = max(locked_dur - self.iter_progress_time, 0.0)
+                if time_budget + self.TIME_EPS < need:
+                    self.iter_progress_time += time_budget
+                    self.total_busy_time_s += time_budget
+                    current_time += time_budget
+                    time_budget = 0.0
+                    break
 
-            if not has_prefill:
+                current_time += need
+                self.total_busy_time_s += need
+                time_budget = max(time_budget - need, 0.0)
+                self.iter_progress_time = 0.0
+                self._locked_iter_plan = None
+
+                decode_id_set = set(decode_ids)
+                prefill_finished_any = False
+                for req in self.running_queue.to_list():
+                    if req.request_id in prefill_chunks_by_id and not req.is_prefill_done():
+                        chunk = min(
+                            prefill_chunks_by_id[req.request_id], req.remaining_prefill_tokens()
+                        )
+                        req.prefilled_tokens += chunk
+                        self.total_prefill_tokens_processed += chunk
+                        if req.is_prefill_done():
+                            req.mark_first_token(current_time)
+                            req.compute_weight = 0.0
+                            prefill_finished_any = True
+                    elif (
+                        req.request_id in decode_id_set
+                        and req.is_prefill_done()
+                        and req.remaining_decode_steps() > 0
+                    ):
+                        req.decoded_tokens += 1
+                        self.total_decode_tokens_processed += 1
+
+                if prefill_finished_any:
+                    self._renormalize_prefill_weights()
+                self._recompute_physical_kv_bytes()
+                completed_all.extend(self._finalize_completed_requests(current_time))
+                preempted_all.extend(self._preempt_until_next_step_fits(current_time))
+                continue
+
+            # 2. 全新迭代边界：先确保下一轮 KV 安全，再按动态 Token 预算或纯 Decode O(1) 推进
+            pre_step_preempted = self._preempt_until_next_step_fits(current_time)
+            if pre_step_preempted:
+                preempted_all.extend(pre_step_preempted)
+                continue
+
+            prefill_plan, decode_reqs = self._plan_next_iteration()
+            if not prefill_plan:
+                if not decode_reqs:
+                    break
                 prev_t = current_time
                 current_time, time_budget, completed, preempted = self._advance_pure_decode_steps(
-                    active_reqs, time_budget, current_time
+                    decode_reqs, time_budget, current_time
                 )
                 self.total_busy_time_s += max(current_time - prev_t, 0.0)
                 completed_all.extend(completed)
                 preempted_all.extend(preempted)
                 continue
 
-            # 存在 Prefill 请求：先校验本轮增量是否触发物理 OOM
-            pre_step_preempted = self._preempt_until_next_step_fits(current_time)
-            if pre_step_preempted:
-                preempted_all.extend(pre_step_preempted)
-                continue
+            prefill_chunks = [(req.prefilled_tokens, chunk) for req, chunk in prefill_plan]
+            decode_cached = [req.input_length + req.decoded_tokens for req in decode_reqs]
+            iter_dur = self._compute_iteration_duration_for_states(prefill_chunks, decode_cached)
 
-            iter_dur = self._compute_current_iteration_duration()
-            need = max(iter_dur - self.iter_progress_time, 0.0)
-            if time_budget + self.TIME_EPS < need:
-                self.iter_progress_time += time_budget
+            if time_budget + self.TIME_EPS < iter_dur:
+                self.iter_progress_time = time_budget
+                self._locked_iter_plan = (
+                    {req.request_id: chunk for req, chunk in prefill_plan},
+                    [req.request_id for req in decode_reqs],
+                    iter_dur,
+                )
                 self.total_busy_time_s += time_budget
                 current_time += time_budget
                 time_budget = 0.0
                 break
 
-            current_time += need
-            self.total_busy_time_s += need
-            time_budget = max(time_budget - need, 0.0)
+            current_time += iter_dur
+            self.total_busy_time_s += iter_dur
+            time_budget = max(time_budget - iter_dur, 0.0)
             self.iter_progress_time = 0.0
+            self._locked_iter_plan = None
 
-            # 应用本轮 Prefill 与 Decode 进度，并实时更新物理 KV 显存
-            for req in active_reqs:
-                if not req.is_prefill_done():
-                    chunk = min(self.prefill_chunk_size, req.remaining_prefill_tokens())
-                    req.prefilled_tokens += chunk
-                    self.total_prefill_tokens_processed += chunk
-                    if req.is_prefill_done():
-                        req.mark_first_token(current_time)
-                elif req.remaining_decode_steps() > 0:
-                    req.decoded_tokens += 1
-                    self.total_decode_tokens_processed += 1
+            prefill_finished_any = False
+            for req, chunk in prefill_plan:
+                req.prefilled_tokens += chunk
+                self.total_prefill_tokens_processed += chunk
+                if req.is_prefill_done():
+                    req.mark_first_token(current_time)
+                    req.compute_weight = 0.0
+                    prefill_finished_any = True
+            for req in decode_reqs:
+                req.decoded_tokens += 1
+                self.total_decode_tokens_processed += 1
 
+            if prefill_finished_any:
+                self._renormalize_prefill_weights()
             self._recompute_physical_kv_bytes()
             completed_all.extend(self._finalize_completed_requests(current_time))
             preempted_all.extend(self._preempt_until_next_step_fits(current_time))
@@ -547,6 +796,7 @@ class LLMInstance:
         self.last_sync_time = target_time
         if self.running_queue.is_empty():
             self.iter_progress_time = 0.0
+            self._locked_iter_plan = None
         return completed_all, preempted_all
 
     def predict_next_completion_time(self, current_time: float) -> Optional[float]:
@@ -559,80 +809,148 @@ class LLMInstance:
 
         sim_time = float(current_time)
         sim_iter_progress = self.iter_progress_time
-        # 轻量拷贝每条请求的推演状态：[in_len, prefilled, decoded, total_decode, weight]
+        sim_slack = self.prefill_slack_weight
+        # 轻量拷贝每条请求的推演状态：[req_id, in_len, prefilled, decoded, total_decode, weight]
         states = [
             [
+                r.request_id,
                 r.input_length,
                 r.prefilled_tokens,
                 r.decoded_tokens,
                 r.total_decode_steps,
-                max(r.compute_weight, 1e-9),
+                r.compute_weight if not r.is_prefill_done() else 0.0,
             ]
             for r in self.running_queue
         ]
-        sim_used_kv = self.kv_bytes_per_token * float(sum(s[1] + s[2] for s in states))
+        sim_used_kv = self.kv_bytes_per_token * float(sum(s[2] + s[3] for s in states))
+
+        def _sim_next_step_delta_tokens() -> int:
+            p_indices = [idx for idx, s in enumerate(states) if s[2] < s[1]]
+            d_cnt = sum(1 for s in states if s[2] >= s[1] and s[3] < s[4])
+            if not p_indices:
+                return d_cnt
+            p_chunks = self._allocate_prefill_chunks(
+                [(states[idx][1] - states[idx][2], states[idx][5]) for idx in p_indices]
+            )
+            return sum(p_chunks) + d_cnt
+
+        def _sim_renorm_prefill() -> None:
+            nonlocal sim_slack
+            p_indices = [idx for idx, s in enumerate(states) if s[2] < s[1]]
+            if not p_indices:
+                sim_slack = 1.0
+                return
+            norm_w, sim_slack = self._normalize_prefill_weight_values(
+                [states[idx][5] for idx in p_indices], sim_slack
+            )
+            for idx, w in zip(p_indices, norm_w):
+                states[idx][5] = w
+
+        # 若当前存在在途锁定的半轮迭代，先精确推演完这半轮
+        if self._locked_iter_plan is not None:
+            prefill_chunks_by_id, decode_ids, locked_dur = self._locked_iter_plan
+            decode_id_set = set(decode_ids)
+            sim_time += max(locked_dur - sim_iter_progress, 0.0)
+            sim_iter_progress = 0.0
+
+            delta_tokens = 0
+            prefill_done_now = False
+            any_finished = False
+            for s in states:
+                if s[0] in prefill_chunks_by_id and s[2] < s[1]:
+                    chunk = min(prefill_chunks_by_id[s[0]], s[1] - s[2])
+                    s[2] += chunk
+                    delta_tokens += chunk
+                    if s[2] >= s[1]:
+                        s[5] = 0.0
+                        prefill_done_now = True
+                elif s[0] in decode_id_set and s[2] >= s[1] and s[3] < s[4]:
+                    s[3] += 1
+                    delta_tokens += 1
+                if s[2] >= s[1] and s[3] >= s[4]:
+                    any_finished = True
+
+            if any_finished:
+                return sim_time
+            if prefill_done_now:
+                _sim_renorm_prefill()
+            sim_used_kv += float(delta_tokens) * self.kv_bytes_per_token
+            if len(states) > 1:
+                next_delta = _sim_next_step_delta_tokens()
+                if (
+                    sim_used_kv + float(next_delta) * self.kv_bytes_per_token
+                    > self.total_kv_bytes + self.RESOURCE_EPS
+                ):
+                    return sim_time
 
         while states:
             m = len(states)
-            prefill_indices = [idx for idx, s in enumerate(states) if s[1] < s[0]]
+            prefill_indices = [idx for idx, s in enumerate(states) if s[2] < s[1]]
 
             if not prefill_indices:
                 # 纯 Decode 阶段：O(1) 计算完成步数与物理 KV 溢出步数，取较小者
-                min_rem = min(max(s[3] - s[2], 0) for s in states)
+                min_rem = min(max(s[4] - s[3], 0) for s in states)
                 if min_rem == 0:
                     return sim_time
 
-                step_kv = float(m) * self.kv_bytes_per_token
+                phys_step_kv = float(m) * self.kv_bytes_per_token
                 free_kv = max(self.total_kv_bytes - sim_used_kv, 0.0)
                 if m > 1:
-                    n_kv_cap = int(math.floor((free_kv + self.RESOURCE_EPS) / max(step_kv, self.TIME_EPS)))
+                    n_kv_cap = int(
+                        math.floor((free_kv + self.RESOURCE_EPS) / max(phys_step_kv, self.TIME_EPS))
+                    )
                     target_steps = min(min_rem, max(n_kv_cap, 1))
                 else:
                     target_steps = min_rem
 
-                base_bytes = self.weight_memory_bytes + self.kv_bytes_per_token * float(
-                    sum(s[0] + s[2] for s in states)
-                )
+                total_cached = sum(s[1] + s[3] for s in states)
+                base_bytes, step_equiv_bytes = self._compute_pure_decode_equiv_bytes(m, total_cached)
                 total_bytes = (
-                    target_steps * base_bytes + 0.5 * target_steps * (target_steps - 1) * step_kv
+                    target_steps * base_bytes
+                    + 0.5 * target_steps * (target_steps - 1) * step_equiv_bytes
                 )
                 total_dur = total_bytes / self.effective_bandwidth_bps
-                return sim_time + max(total_dur - sim_iter_progress, 0.0)
+                return sim_time + total_dur
 
-            # 混合/Prefill 阶段：推进一个 chunk 迭代并检查之后是否触发 OOM
-            prefill_items: List[Tuple[int, int, float]] = []
-            decode_cached: List[int] = []
-            delta_tokens = 0
-            for s in states:
-                if s[1] < s[0]:
-                    chunk = min(self.prefill_chunk_size, s[0] - s[1])
-                    prefill_items.append((s[1], chunk, s[4]))
-                    delta_tokens += chunk
-                elif s[2] < s[3]:
-                    decode_cached.append(s[0] + s[2])
-                    delta_tokens += 1
+            # 混合/Prefill 阶段：按动态 Token 预算推进一个分块迭代并检查完成或 OOM
+            chunks = self._allocate_prefill_chunks(
+                [(states[idx][1] - states[idx][2], states[idx][5]) for idx in prefill_indices]
+            )
+            prefill_chunks = [
+                (states[idx][2], chunk) for idx, chunk in zip(prefill_indices, chunks)
+            ]
+            decode_indices = [
+                idx for idx, s in enumerate(states) if s[2] >= s[1] and s[3] < s[4]
+            ]
+            decode_cached = [states[idx][1] + states[idx][3] for idx in decode_indices]
 
-            iter_dur = self._compute_iteration_duration_for_states(prefill_items, decode_cached)
-            sim_time += max(iter_dur - sim_iter_progress, 0.0)
-            sim_iter_progress = 0.0
+            iter_dur = self._compute_iteration_duration_for_states(prefill_chunks, decode_cached)
+            sim_time += iter_dur
 
-            for s in states:
-                if s[1] < s[0]:
-                    s[1] += min(self.prefill_chunk_size, s[0] - s[1])
-                elif s[2] < s[3]:
-                    s[2] += 1
-                if s[1] >= s[0] and s[2] >= s[3]:
-                    return sim_time
+            prefill_done_now = False
+            any_finished = False
+            for idx, chunk in zip(prefill_indices, chunks):
+                states[idx][2] += chunk
+                if states[idx][2] >= states[idx][1]:
+                    states[idx][5] = 0.0
+                    prefill_done_now = True
+                    if states[idx][3] >= states[idx][4]:
+                        any_finished = True
+            for idx in decode_indices:
+                states[idx][3] += 1
+                if states[idx][3] >= states[idx][4]:
+                    any_finished = True
 
+            if any_finished:
+                return sim_time
+            if prefill_done_now:
+                _sim_renorm_prefill()
+
+            delta_tokens = sum(chunks) + len(decode_indices)
             sim_used_kv += float(delta_tokens) * self.kv_bytes_per_token
             # 检查下轮迭代是否将触发 OOM 抢占（若是，则 sim_time 即为抢占触发时刻）
             if m > 1:
-                next_delta_tokens = 0
-                for s in states:
-                    if s[1] < s[0]:
-                        next_delta_tokens += min(self.prefill_chunk_size, s[0] - s[1])
-                    elif s[2] < s[3]:
-                        next_delta_tokens += 1
+                next_delta_tokens = _sim_next_step_delta_tokens()
                 if (
                     sim_used_kv + float(next_delta_tokens) * self.kv_bytes_per_token
                     > self.total_kv_bytes + self.RESOURCE_EPS
@@ -647,8 +965,9 @@ class LLMInstance:
     ) -> Tuple[bool, str, List[Request], List[Request]]:
         """
         将请求接纳进当前实例运行队列：
-        先同步至 current_time，校验基于预测值的容量，再按 w_u = alpha, w_i = (1 - alpha) * a_i0 分配权重。
-        物理 KV 占用从当前实际进度开始随 Prefill/Decode 实时增长。
+        - 先同步至 current_time 并校验容量；
+        - 若请求仍需执行 Prefill，则在活跃 Prefill 池与留白份额间按 w_u = alpha, w_i <- (1 - alpha) * w_i 更新配额；
+        - 若当前存在在途半轮迭代（_locked_iter_plan 非空），新请求自动在下一迭代边界正式参批，不搭半轮便车。
         """
         completed, preempted = self.sync_to(current_time)
         can_fit, reason = self.can_fit_resources(req)
@@ -656,17 +975,24 @@ class LLMInstance:
             return False, reason, completed, preempted
 
         alpha = float(min(max(alpha, conf.MIN_COMPUTE_SHARE), conf.MAX_COMPUTE_SHARE))
-        if self.running_queue.is_empty():
-            req.compute_weight = 1.0
+        was_empty = self.running_queue.is_empty()
+        if was_empty:
             self.iter_progress_time = 0.0
+            self._locked_iter_plan = None
+
+        if req.is_prefill_done():
+            req.compute_weight = 0.0
             self.running_queue.push(req)
+            self._renormalize_prefill_weights()
         else:
-            self._renormalize_running_weights()
+            self._renormalize_prefill_weights()
             for inflight in self.running_queue:
-                inflight.compute_weight *= 1.0 - alpha
+                if not inflight.is_prefill_done():
+                    inflight.compute_weight *= 1.0 - alpha
+            self.prefill_slack_weight *= 1.0 - alpha
             req.compute_weight = alpha
             self.running_queue.push(req)
-            self._renormalize_running_weights()
+            self._renormalize_prefill_weights()
 
         req.mark_started(current_time, self.instance_id)
         self._recompute_physical_kv_bytes()

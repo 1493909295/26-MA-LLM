@@ -89,10 +89,11 @@ MODEL_CONFIG = {  # 单卡单实例部署的大语言模型静态结构参数（
 
 
 # ============================= 连续批处理执行参数 =============================
-PREFILL_CHUNK_SIZE = 512  # Chunked Prefill 每轮单请求允许处理的最大输入 token 数 b。
-DEFAULT_COMPUTE_SHARE = 0.5  # 非 RL 基准策略接纳新请求时使用的默认初始算力份额 alpha（0~1）。
-MIN_COMPUTE_SHARE = 1e-3  # 算力份额 alpha 下界裁剪值，防止除零。
-MAX_COMPUTE_SHARE = 1.0 - 1e-3  # 算力份额 alpha 上界裁剪值，避免挤占在途权重归零。
+PREFILL_CHUNK_SIZE = 1024  # 单轮融合迭代允许注入的最大 Prefill Token 总预算 B_max。
+MIN_PREFILL_CHUNK_SIZE = 32  # 单条活跃 Prefill 请求每轮保底处理的最小分块粒度 q_min（对齐分页块整数倍）。
+DEFAULT_COMPUTE_SHARE = 1.0  # 非 RL 基准策略在无其他 Prefill 竞争时使用的默认满额配额份额 alpha。
+MIN_COMPUTE_SHARE = 0.03  # 连续配额份额 alpha 下界裁剪值（约对应 MIN_PREFILL_CHUNK_SIZE / PREFILL_CHUNK_SIZE）。
+MAX_COMPUTE_SHARE = 1.0  # 连续配额份额 alpha 上界裁剪值（1.0 表示允许占满单轮 Prefill 预算 B_max）。
 
 
 # ============================= 软违约 SLO、动态显存与预测模式配置 =============================

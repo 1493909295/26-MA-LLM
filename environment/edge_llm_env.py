@@ -262,7 +262,7 @@ class EdgeLLMEnv(AECEnv):
     def _default_instance_selector(
         self, node: EdgeNode, req: Request, current_time: float
     ) -> Tuple[str, float]:
-        """默认实例选择：优先选择可容纳且剩余物理 KV Cache 最充裕的实例，按均分份额 1/(n+1) 入批。"""
+        """默认实例选择：优先选择可容纳且剩余物理 KV Cache 最充裕的实例，按活跃 Prefill 数均分预算配额。"""
         _ = current_time
         best_inst = node.instance_list[0]
         best_score = (-1, -1.0)
@@ -272,7 +272,8 @@ class EdgeLLMEnv(AECEnv):
             if score > best_score:
                 best_score = score
                 best_inst = inst
-        equal_alpha = 1.0 / float(len(best_inst.running_queue) + 1)
+        active_prefill = sum(1 for r in best_inst.running_queue if not r.is_prefill_done())
+        equal_alpha = 1.0 / float(active_prefill + 1)
         return best_inst.instance_id, equal_alpha
 
     # ------------------------ 拓扑通信与跳数规则 ------------------------
