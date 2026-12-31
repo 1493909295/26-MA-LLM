@@ -356,12 +356,15 @@ class LLMInstance:
     def _normalize_prefill_weight_values(
         self, raw_weights: List[float], raw_slack: float
     ) -> Tuple[List[float], float]:
-        """在活跃 Prefill 请求与解码保护留白份额之间执行带下界保护的归一化。"""
+        """
+        在活跃 Prefill 请求与解码保护留白份额之间执行归一化：
+        仅施加极小数值防下溢底线（1e-9），避免高 alpha 入批时粗粒度截断抹平在途请求的相对优先级比例；
+        单轮最小 token 推进保障统一由 _allocate_prefill_chunks 中的 min_prefill_chunk_size 负责。
+        """
         m_p = len(raw_weights)
         if m_p == 0:
             return [], 1.0
-        cfg_min_w = max(float(getattr(conf, "MIN_COMPUTE_SHARE", 0.03)), 1e-6)
-        min_w = min(cfg_min_w, 1.0 / float(m_p))
+        weight_eps = 1e-9
         slack_w = max(float(raw_slack), 0.0)
         pos_weights = [max(float(w), 0.0) for w in raw_weights]
         total_w = sum(pos_weights) + slack_w
@@ -369,7 +372,7 @@ class LLMInstance:
             uniform_w = 1.0 / float(m_p)
             return [uniform_w for _ in range(m_p)], 0.0
 
-        floored = [max(w / total_w, min_w) for w in pos_weights]
+        floored = [max(w / total_w, weight_eps) for w in pos_weights]
         norm_slack = slack_w / total_w
         denom = sum(floored) + norm_slack
         return [w / denom for w in floored], norm_slack / denom
@@ -395,12 +398,12 @@ class LLMInstance:
         self.prefill_slack_weight = norm_slack
 
     def _allocate_prefill_chunks(
-        self, rem_and_weights: List[Tuple[int, float]]
+        self, rem_and_weights: List[Tuple[int, float]], apply_slack: bool = True
     ) -> List[int]:
         """
         工作守恒水填充（Water-Filling）分配单轮活跃 Prefill 分块 token 数 q_i^r：
-        - 活跃总预算 B_active = min(B_max, max(m_p * q_min, round(B_max * sum(w_i))))，
-          完整保留 prefill_slack_weight 的解码保护留白语义；
+        - 仅当本轮存在在途 Decode 请求（apply_slack=True）时，按 sum(w_i) = 1 - slack 缩减活跃总预算，
+          实现解码保护留白；若无在途 Decode（空卡或纯 Prefill 批，apply_slack=False），自动满额利用 B_max 杜绝空转；
         - 先为每条请求分配保底粒度 min(rem_i, eff_min)，再将剩余预算按权重 w_i 比例水填充；
         - 短请求未用完的配额自动回流重分配给同批其余未饱和 Prefill 请求，杜绝配额空转浪费。
         """
@@ -413,13 +416,15 @@ class LLMInstance:
         weights = [max(float(weight), 0.0) for _, weight in rem_and_weights]
         eff_min = max(1, min(self.min_prefill_chunk_size, max(budget // m_p, 1)))
 
-        # 活跃总预算遵循 sum(w_i) = 1 - slack，兼顾多请求水填充与单请求解码保护留白
-        active_w_sum = min(max(sum(weights), 0.0), 1.0)
         cap = max(budget, m_p)
-        active_budget = min(
-            cap,
-            max(m_p * eff_min, int(round(active_w_sum * float(budget)))),
-        )
+        if apply_slack:
+            active_w_sum = min(max(sum(weights), 0.0), 1.0)
+            active_budget = min(
+                cap,
+                max(m_p * eff_min, int(round(active_w_sum * float(budget)))),
+            )
+        else:
+            active_budget = cap
 
         # 快速路径：所有活跃 Prefill 剩余总 token 不超过本轮活跃预算，直接一次性全部吃满
         if sum(rems) <= active_budget:
@@ -497,7 +502,8 @@ class LLMInstance:
             return [], decode_reqs
 
         chunks = self._allocate_prefill_chunks(
-            [(r.remaining_prefill_tokens(), r.compute_weight) for r in prefill_reqs]
+            [(r.remaining_prefill_tokens(), r.compute_weight) for r in prefill_reqs],
+            apply_slack=bool(decode_reqs),
         )
         return list(zip(prefill_reqs, chunks)), decode_reqs
 
@@ -830,7 +836,8 @@ class LLMInstance:
             if not p_indices:
                 return d_cnt
             p_chunks = self._allocate_prefill_chunks(
-                [(states[idx][1] - states[idx][2], states[idx][5]) for idx in p_indices]
+                [(states[idx][1] - states[idx][2], states[idx][5]) for idx in p_indices],
+                apply_slack=(d_cnt > 0),
             )
             return sum(p_chunks) + d_cnt
 
@@ -913,14 +920,15 @@ class LLMInstance:
                 return sim_time + total_dur
 
             # 混合/Prefill 阶段：按动态 Token 预算推进一个分块迭代并检查完成或 OOM
+            decode_indices = [
+                idx for idx, s in enumerate(states) if s[2] >= s[1] and s[3] < s[4]
+            ]
             chunks = self._allocate_prefill_chunks(
-                [(states[idx][1] - states[idx][2], states[idx][5]) for idx in prefill_indices]
+                [(states[idx][1] - states[idx][2], states[idx][5]) for idx in prefill_indices],
+                apply_slack=bool(decode_indices),
             )
             prefill_chunks = [
                 (states[idx][2], chunk) for idx, chunk in zip(prefill_indices, chunks)
-            ]
-            decode_indices = [
-                idx for idx, s in enumerate(states) if s[2] >= s[1] and s[3] < s[4]
             ]
             decode_cached = [states[idx][1] + states[idx][3] for idx in decode_indices]
 
@@ -986,11 +994,14 @@ class LLMInstance:
             self._renormalize_prefill_weights()
         else:
             self._renormalize_prefill_weights()
+            # 多 Prefill 共存时对 alpha=1.0 留出极小正缩放因子 (1e-3)，防止永久抹零旧请求相对优先级比例与解码留白
+            has_other_prefill = any(not inflight.is_prefill_done() for inflight in self.running_queue)
+            eff_alpha = min(alpha, 1.0 - 1e-3) if has_other_prefill else alpha
             for inflight in self.running_queue:
                 if not inflight.is_prefill_done():
-                    inflight.compute_weight *= 1.0 - alpha
-            self.prefill_slack_weight *= 1.0 - alpha
-            req.compute_weight = alpha
+                    inflight.compute_weight *= 1.0 - eff_alpha
+            self.prefill_slack_weight *= 1.0 - eff_alpha
+            req.compute_weight = eff_alpha
             self.running_queue.push(req)
             self._renormalize_prefill_weights()
 
