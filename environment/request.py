@@ -1,5 +1,6 @@
 """LLM 推理请求实体（Request）与通用队列容器（RequestQueue）。"""
-from typing import Dict, Iterator, List, Optional
+from collections import deque
+from typing import Deque, Dict, Iterator, List, Optional
 
 
 QUANTILE_KEYS = ("q10", "q25", "q50", "q75", "q90", "q95")
@@ -427,31 +428,49 @@ class Request:
 
 
 class RequestQueue:
-    """通用请求队列容器，供节点等待队列、实例运行队列和完成队列复用。"""
+    """通用请求队列容器（双端 O(1) 操作 + 哈希 O(1) 成员查询），供节点等待队列与实例运行队列复用。"""
 
     def __init__(self):
-        self._queue: List[Request] = []
+        self._queue: Deque[Request] = deque()
+        self._id_counts: Dict[str, int] = {}
+
+    def _inc_id(self, request_id: str) -> None:
+        self._id_counts[request_id] = self._id_counts.get(request_id, 0) + 1
+
+    def _dec_id(self, request_id: str) -> None:
+        cnt = self._id_counts.get(request_id, 0)
+        if cnt <= 1:
+            self._id_counts.pop(request_id, None)
+        else:
+            self._id_counts[request_id] = cnt - 1
 
     def clear(self) -> None:
         self._queue.clear()
+        self._id_counts.clear()
 
     def push(self, req: Request) -> None:
         self._queue.append(req)
+        self._inc_id(req.request_id)
 
     def push_front(self, req: Request) -> None:
-        """将高优先或被 OOM 抢占重算的请求插回队首。"""
-        self._queue.insert(0, req)
+        """将高优先或被 OOM 抢占重算的请求 O(1) 插回队首。"""
+        self._queue.appendleft(req)
+        self._inc_id(req.request_id)
 
     def pop(self) -> Optional[Request]:
         if not self._queue:
             return None
-        return self._queue.pop(0)
+        req = self._queue.popleft()
+        self._dec_id(req.request_id)
+        return req
 
     def pop_back(self) -> Optional[Request]:
-        """弹出队尾（最新入批）请求，供 vLLM 风格 LIFO OOM 抢占使用。"""
+        """O(1) 弹出队尾（最新入批）请求，供 vLLM 风格 LIFO OOM 抢占使用。"""
         if not self._queue:
             return None
-        return self._queue.pop()
+        req = self._queue.pop()
+        self._dec_id(req.request_id)
+        return req
 
     def peek(self) -> Optional[Request]:
         if not self._queue:
@@ -460,14 +479,21 @@ class RequestQueue:
 
     def remove_by_id(self, request_id: str) -> Optional[Request]:
         target_id = str(request_id)
+        if target_id not in self._id_counts or not self._queue:
+            return None
+        if self._queue[0].request_id == target_id:
+            return self.pop()
+        if self._queue[-1].request_id == target_id:
+            return self.pop_back()
         for idx, req in enumerate(self._queue):
             if req.request_id == target_id:
-                return self._queue.pop(idx)
+                del self._queue[idx]
+                self._dec_id(target_id)
+                return req
         return None
 
     def contains(self, request_id: str) -> bool:
-        target_id = str(request_id)
-        return any(req.request_id == target_id for req in self._queue)
+        return str(request_id) in self._id_counts
 
     def is_empty(self) -> bool:
         return len(self._queue) == 0

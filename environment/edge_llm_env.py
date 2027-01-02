@@ -1,8 +1,9 @@
 """基于 PettingZoo AECEnv 的纯事件驱动多边缘 LLM 请求调度仿真环境（软违约 + 动态显存版）。"""
+from collections import deque
 import copy
 import functools
 import heapq
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple, Union
 
 from gymnasium import spaces
 import networkx as nx
@@ -116,6 +117,8 @@ class EdgeLLMEnv(AECEnv):
     INST_FEAT_DIM = 7
     TRANSIT_FEAT_DIM = 4
     TIME_EPS = 1e-9
+    DEFAULT_MAX_RECENT_FEEDBACKS = 256
+    DEFAULT_MAX_PENDING_OUTCOMES = 4096
 
     def __init__(
         self,
@@ -280,8 +283,27 @@ class EdgeLLMEnv(AECEnv):
         self._in_transit_by_dst: Dict[str, Dict[str, Tuple[Request, float]]] = {
             nid: {} for nid in self.edge_node_ids
         }
-        self.recent_instance_feedbacks: List[Dict[str, Any]] = []
-        self.pending_outcome_events: List[Dict[str, Any]] = []
+        self.max_recent_feedbacks: int = max(
+            int(getattr(self.config, "MAX_RECENT_FEEDBACKS", self.DEFAULT_MAX_RECENT_FEEDBACKS)),
+            0,
+        )
+        num_reqs_cfg = int(getattr(self.config, "NUM_REQUESTS", 1000))
+        self.max_pending_outcome_events: int = max(
+            int(
+                getattr(
+                    self.config,
+                    "MAX_PENDING_OUTCOME_EVENTS",
+                    max(self.DEFAULT_MAX_PENDING_OUTCOMES, 2 * num_reqs_cfg),
+                )
+            ),
+            1,
+        )
+        self.recent_instance_feedbacks: Deque[Dict[str, Any]] = deque(
+            maxlen=self.max_recent_feedbacks
+        )
+        self.pending_outcome_events: Deque[Dict[str, Any]] = deque(
+            maxlen=self.max_pending_outcome_events
+        )
         self.total_admission_failures: int = 0
         self.has_reset: bool = False
 
@@ -448,9 +470,17 @@ class EdgeLLMEnv(AECEnv):
         """弹出并返回自上次调用以来产生的所有请求完成终局事件。"""
         if not self.pending_outcome_events:
             return []
-        events = self.pending_outcome_events
-        self.pending_outcome_events = []
+        events = list(self.pending_outcome_events)
+        self.pending_outcome_events.clear()
         return events
+
+    def pop_recent_feedbacks(self) -> List[Dict[str, Any]]:
+        """弹出并返回近期有界缓冲区内累积的实例接纳反馈记录。"""
+        if not self.recent_instance_feedbacks:
+            return []
+        feedbacks = list(self.recent_instance_feedbacks)
+        self.recent_instance_feedbacks.clear()
+        return feedbacks
 
     def _notify_completed_requests(self, node_id: str, completed_reqs: List[Request]) -> None:
         if not completed_reqs:
@@ -647,7 +677,9 @@ class EdgeLLMEnv(AECEnv):
 
         return False
 
-    def _force_admit_on_empty_node(self, node: EdgeNode) -> int:
+    def _force_admit_on_empty_node(
+        self, node: EdgeNode, ranked_candidates: Optional[List[Request]] = None
+    ) -> int:
         """
         全空节点防永久停滞兜底：
         仅当本节点所有实例均空载（无任何在途请求与后续完成事件）但等待队列仍非空时触发。
@@ -659,8 +691,14 @@ class EdgeLLMEnv(AECEnv):
         if any(not inst.running_queue.is_empty() for inst in node.instance_list):
             return 0
 
-        ranked_candidates = self.queue_ranker(node, self.current_time)
-        for req in ranked_candidates:
+        candidates = (
+            ranked_candidates
+            if ranked_candidates is not None
+            else self.queue_ranker(node, self.current_time)
+        )
+        for req in candidates:
+            if not node.waiting_queue.contains(req.request_id):
+                continue
             capable = [inst for inst in node.instance_list if inst.can_fit_resources(req)[0]]
             if not capable:
                 continue
@@ -728,12 +766,25 @@ class EdgeLLMEnv(AECEnv):
         enable_fallback = bool(getattr(self.config, "ENABLE_DISPATCH_FALLBACK", True))
         enable_empty_guard = bool(getattr(self.config, "ENABLE_EMPTY_NODE_GUARD", True))
 
+        ranked_candidates: List[Request] = []
+        cursor = 0
+        needs_rerank = True
+
         while not node.waiting_queue.is_empty():
-            ranked_candidates = self.queue_ranker(node, self.current_time)
-            next_req = next(
-                (r for r in ranked_candidates if r.request_id not in failed_in_round),
-                None,
-            )
+            if needs_rerank:
+                ranked_candidates = self.queue_ranker(node, self.current_time)
+                cursor = 0
+                needs_rerank = False
+
+            next_req: Optional[Request] = None
+            while cursor < len(ranked_candidates):
+                cand = ranked_candidates[cursor]
+                cursor += 1
+                if cand.request_id not in failed_in_round and node.waiting_queue.contains(
+                    cand.request_id
+                ):
+                    next_req = cand
+                    break
             if next_req is None:
                 break
 
@@ -745,14 +796,26 @@ class EdgeLLMEnv(AECEnv):
                 self._notify_completed_requests(node_id, [next_req])
                 continue
 
+            prev_wait_len = len(node.waiting_queue)
+            prev_completed = node.completed_count
+            prev_preemptions = node.preemption_count
+
             inst_id, alpha = self.instance_selector(node, next_req, self.current_time)
             success, _, _ = self.try_admit_request(node, next_req, inst_id, alpha)
             if success:
                 admitted_count += 1
+                needs_rerank = True
             elif enable_fallback and self._try_admit_fallback(node, next_req, inst_id):
                 admitted_count += 1
+                needs_rerank = True
             else:
                 failed_in_round.add(next_req.request_id)
+                if (
+                    len(node.waiting_queue) != prev_wait_len
+                    or node.completed_count != prev_completed
+                    or node.preemption_count != prev_preemptions
+                ):
+                    needs_rerank = True
 
         # 第 2 层兜底：若整节点所有实例全空但仍有等待请求，强制派发 1 条防零事件永久停滞
         if (
@@ -760,7 +823,8 @@ class EdgeLLMEnv(AECEnv):
             and not node.waiting_queue.is_empty()
             and all(inst.running_queue.is_empty() for inst in node.instance_list)
         ):
-            admitted_count += self._force_admit_on_empty_node(node)
+            cached_rank = None if needs_rerank else ranked_candidates
+            admitted_count += self._force_admit_on_empty_node(node, ranked_candidates=cached_rank)
 
         return admitted_count
 
@@ -808,8 +872,8 @@ class EdgeLLMEnv(AECEnv):
         self._event_seq = 0
         self.current_time = 0.0
         self.current_request = None
-        self.recent_instance_feedbacks = []
-        self.pending_outcome_events = []
+        self.recent_instance_feedbacks.clear()
+        self.pending_outcome_events.clear()
         self.total_admission_failures = 0
         self.routing_matrix = {
             src: {dst: 0 for dst in self.edge_node_ids} for src in self.edge_node_ids
@@ -1207,6 +1271,7 @@ class EdgeLLMEnv(AECEnv):
             else:
                 action = int(router_policy(self, agent, obs))
             self.step(action)
+            self.pending_outcome_events.clear()
 
         return self.get_episode_metrics()
 

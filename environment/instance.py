@@ -145,9 +145,9 @@ class LLMInstance:
         self.effective_bandwidth_bps: float = self.mem_bandwidth_bps * self.bandwidth_util
         self.max_batch_size: int = int(self.gpu_spec["max_batch_size"])
 
-        # 运行队列、完成队列与实时物理显存记账
+        # 运行队列、完成计数与实时物理显存记账
         self.running_queue = RequestQueue()
-        self.completed_queue = RequestQueue()
+        self.completed_count: int = 0
         self.used_kv_bytes: float = 0.0
 
         # 动态 Token 预算配额状态：活跃 Prefill 权重之和 + 解码保护留白权重 prefill_slack_weight == 1.0
@@ -184,7 +184,7 @@ class LLMInstance:
     def reset(self) -> None:
         """清空实例队列与运行态统计，用于新回合重置。"""
         self.running_queue.clear()
-        self.completed_queue.clear()
+        self.completed_count = 0
         self.used_kv_bytes = 0.0
         self.prefill_slack_weight = 1.0
         self.last_sync_time = 0.0
@@ -609,7 +609,7 @@ class LLMInstance:
         if sole is None:
             return []
         sole.mark_kv_truncated(finish_time)
-        self.completed_queue.push(sole)
+        self.completed_count += 1
         self.total_kv_truncations += 1
         self._recompute_physical_kv_bytes()
         self._renormalize_prefill_weights()
@@ -624,7 +624,7 @@ class LLMInstance:
             if req.is_finished():
                 self.running_queue.remove_by_id(req.request_id)
                 req.mark_finished(finish_time)
-                self.completed_queue.push(req)
+                self.completed_count += 1
                 completed_now.append(req)
         if completed_now:
             self._recompute_physical_kv_bytes()

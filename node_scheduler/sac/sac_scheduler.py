@@ -478,8 +478,9 @@ class SACNodeScheduler:
         queue_ranker: Optional[Callable[[EdgeNode, float], List[Request]]] = None,
         admission_validator: Optional[Callable[[LLMInstance, Request, float, float], Tuple[bool, str]]] = None,
     ) -> None:
-        """一键挂载到 EdgeLLMEnv（默认 FCFS 队列；后续传研究点二/三函数即可无缝接轨）。"""
+        """一键挂载到 EdgeLLMEnv（先清空残留回调，默认 FCFS 队列；后续传研究点二/三函数即可无缝接轨）。"""
         self._env = env
+        env.reset_node_schedulers()
         env.set_node_schedulers(
             queue_ranker=queue_ranker,
             instance_selector=self.select_instance,
