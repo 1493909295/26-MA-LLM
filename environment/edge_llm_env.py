@@ -114,6 +114,7 @@ class EdgeLLMEnv(AECEnv):
     REQ_FEAT_DIM = 8
     NODE_FEAT_DIM = 8
     INST_FEAT_DIM = 7
+    TRANSIT_FEAT_DIM = 4
     TIME_EPS = 1e-9
 
     def __init__(
@@ -176,6 +177,14 @@ class EdgeLLMEnv(AECEnv):
             ]
             or [1.0]
         )
+        edge_latencies = [
+            float(d.get("weight", 0.0)) for _, _, d in self.base_graph.edges(data=True)
+        ]
+        cfg_lat_range = getattr(self.config, "EDGE_LATENCY_RANGE", (0.02, 0.10))
+        cfg_max_lat = (
+            float(cfg_lat_range[1]) if cfg_lat_range and len(cfg_lat_range) >= 2 else 0.10
+        )
+        self.max_edge_latency_s: float = max(edge_latencies + [cfg_max_lat, 1e-6])
 
         # 2. 定义 PettingZoo 智能体与动作/观测空间
         self.edge_node_ids: List[str] = [node.node_id for node in self.base_nodes]
@@ -201,16 +210,20 @@ class EdgeLLMEnv(AECEnv):
         }
 
         # 观测维度：当前请求特征(8) + 本节点特征(8) + 本节点各实例特征(K*7) + 到全部节点链路时延(N)
+        self.topology_feat_dim: int = (self.num_edge_nodes * (self.num_edge_nodes - 1)) // 2
         self.local_obs_dim: int = (
             self.REQ_FEAT_DIM
             + self.NODE_FEAT_DIM
             + self.max_inst_per_node * self.INST_FEAT_DIM
             + self.num_edge_nodes
         )
+        # 全局状态维度：当前请求(8) + 各节点状态(N*8) + 各实例状态(N*K*7) + 各节点在途请求(N*4) + 全网无向拓扑时延上三角(N*(N-1)/2)
         self.global_state_dim: int = (
             self.REQ_FEAT_DIM
             + self.num_edge_nodes * self.NODE_FEAT_DIM
             + self.num_edge_nodes * self.max_inst_per_node * self.INST_FEAT_DIM
+            + self.num_edge_nodes * self.TRANSIT_FEAT_DIM
+            + self.topology_feat_dim
         )
         self.observation_spaces: Dict[str, spaces.Space] = {
             agent: spaces.Dict(
@@ -264,6 +277,9 @@ class EdgeLLMEnv(AECEnv):
 
         self.routing_matrix: Dict[str, Dict[str, int]] = {}
         self._request_route_agents: Dict[str, List[str]] = {}
+        self._in_transit_by_dst: Dict[str, Dict[str, Tuple[Request, float]]] = {
+            nid: {} for nid in self.edge_node_ids
+        }
         self.recent_instance_feedbacks: List[Dict[str, Any]] = []
         self.pending_outcome_events: List[Dict[str, Any]] = []
         self.total_admission_failures: int = 0
@@ -796,6 +812,7 @@ class EdgeLLMEnv(AECEnv):
             src: {dst: 0 for dst in self.edge_node_ids} for src in self.edge_node_ids
         }
         self._request_route_agents = {}
+        self._in_transit_by_dst = {nid: {} for nid in self.edge_node_ids}
 
         self.agents = self.possible_agents[:]
         self.rewards = {a: 0.0 for a in self.agents}
@@ -859,6 +876,7 @@ class EdgeLLMEnv(AECEnv):
                 if event_type == EVENT_TRANSFER_ARRIVAL:
                     req = self.request_map[payload["request_id"]]
                     node_id = payload["node_id"]
+                    self._in_transit_by_dst[node_id].pop(req.request_id, None)
                     node = self.node_map[node_id]
 
                     if not self.can_forward_request(req):
@@ -962,8 +980,10 @@ class EdgeLLMEnv(AECEnv):
                 config=self.config,
             )
             self.rewards[agent] -= hop_cost
+            arrival_time = self.current_time + latency_s
+            self._in_transit_by_dst[target_node_id][req.request_id] = (req, arrival_time)
             self._push_event(
-                event_time=self.current_time + latency_s,
+                event_time=arrival_time,
                 event_type=EVENT_TRANSFER_ARRIVAL,
                 payload={"request_id": req.request_id, "node_id": target_node_id},
             )
@@ -1038,14 +1058,81 @@ class EdgeLLMEnv(AECEnv):
             )
         return feats.reshape(-1)
 
+    def get_in_transit_summary(self) -> Dict[str, Dict[str, float]]:
+        """返回各目标节点当前在途（IN_TRANSIT）请求的只读汇总（严格仅使用可观测/预测字段）。"""
+        summary: Dict[str, Dict[str, float]] = {}
+        for node_id in self.edge_node_ids:
+            items = self._in_transit_by_dst.get(node_id, {})
+            input_tokens = sum(float(req.input_length) for req, _ in items.values())
+            pred_output_tokens = sum(
+                float(req.get_remaining_pred_mean()) for req, _ in items.values()
+            )
+            min_rem_eta = (
+                min(max(float(eta) - self.current_time, 0.0) for _, eta in items.values())
+                if items
+                else 0.0
+            )
+            summary[node_id] = {
+                "count": float(len(items)),
+                "input_tokens": input_tokens,
+                "pred_output_tokens": pred_output_tokens,
+                "min_remaining_eta_s": min_rem_eta,
+            }
+        return summary
+
+    def _encode_node_in_transit_features(self, node_id: str) -> np.ndarray:
+        """
+        4 维目标节点在途请求特征（严格零真值泄露）：
+        [count_norm, input_tokens_norm, pred_output_tokens_norm, imminent_arrival_load]
+        """
+        items = self._in_transit_by_dst.get(node_id, {})
+        if not items:
+            return np.zeros(self.TRANSIT_FEAT_DIM, dtype=np.float32)
+
+        q_scale = float(self.config.QUEUE_LENGTH_SCALE)
+        tok_scale = float(self.config.TOKEN_LENGTH_SCALE)
+        lat_scale = max(self.max_edge_latency_s, 1e-6)
+
+        count = len(items)
+        input_tokens = 0.0
+        pred_output_tokens = 0.0
+        imminent_weight = 0.0
+        for req, eta in items.values():
+            input_tokens += float(req.input_length)
+            pred_output_tokens += float(req.get_remaining_pred_mean())
+            rem_eta = max(float(eta) - self.current_time, 0.0)
+            imminent_weight += float(np.clip(1.0 - rem_eta / lat_scale, 0.0, 1.0))
+
+        return np.array(
+            [
+                count / q_scale,
+                input_tokens / (tok_scale * q_scale),
+                pred_output_tokens / (tok_scale * q_scale),
+                imminent_weight / q_scale,
+            ],
+            dtype=np.float32,
+        )
+
+    def _encode_topology_latencies(self) -> np.ndarray:
+        """编码全网无向拓扑上三角通信时延向量（N*(N-1)/2 维），按最大链路时延归一化。"""
+        if self.topology_feat_dim == 0 or self.graph is None:
+            return np.zeros(self.topology_feat_dim, dtype=np.float32)
+        lat_scale = max(self.max_edge_latency_s, 1e-6)
+        vals = [
+            self.get_edge_latency(self.edge_node_ids[i], self.edge_node_ids[j]) / lat_scale
+            for i in range(self.num_edge_nodes)
+            for j in range(i + 1, self.num_edge_nodes)
+        ]
+        return np.array(vals, dtype=np.float32)
+
     def observe(self, agent: str) -> Dict[str, np.ndarray]:
         """返回指定边缘节点的局部观测向量与合法动作掩码。"""
         node = self.node_map[agent]
         req = self.current_request if agent == self.agent_selection else None
-        t_scale = float(self.config.TIME_HORIZON_SCALE_S)
+        lat_scale = max(self.max_edge_latency_s, 1e-6)
 
         link_latencies = np.array(
-            [self.get_edge_latency(agent, dst) / t_scale for dst in self.edge_node_ids],
+            [self.get_edge_latency(agent, dst) / lat_scale for dst in self.edge_node_ids],
             dtype=np.float32,
         )
         local_obs = np.concatenate(
@@ -1062,12 +1149,16 @@ class EdgeLLMEnv(AECEnv):
         }
 
     def state(self) -> np.ndarray:
-        """返回用于 CTDE Critic 的全局状态向量（同样零真值泄露）。"""
+        """返回用于 CTDE Critic 的全局状态向量（含在途请求与全网拓扑时延，同样零真值泄露）。"""
         parts = [self._encode_request_features(self.current_request)]
         for node in self.nodes:
             parts.append(self._encode_node_features(node))
         for node in self.nodes:
             parts.append(self._encode_node_instances_features(node))
+        for node_id in self.edge_node_ids:
+            parts.append(self._encode_node_in_transit_features(node_id))
+        if self.topology_feat_dim > 0:
+            parts.append(self._encode_topology_latencies())
         return np.concatenate(parts).astype(np.float32)
 
     def _refresh_infos(self) -> None:
