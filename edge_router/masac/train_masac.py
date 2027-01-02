@@ -222,6 +222,7 @@ def train_masac(
         "hidden_dim": cfg.MASAC_HIDDEN_DIM,
         "eval_deterministic": bool(getattr(cfg, "MASAC_EVAL_DETERMINISTIC", False)),
         "eval_temperature": float(getattr(cfg, "MASAC_EVAL_TEMPERATURE", 1.0)),
+        "discount_horizon_s": getattr(cfg, "MASAC_DISCOUNT_HORIZON_S", 0.5),
         "local_outbound_decay_tau_s": float(getattr(cfg, "LOCAL_OUTBOUND_DECAY_TAU_S", 3.0)),
         "seed": cfg.SEED,
     }

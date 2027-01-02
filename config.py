@@ -200,7 +200,8 @@ MASAC_USE_CPU_INFERENCE_SYNC = True  # 是否使用 CPU 轻量推理副本执行
 MASAC_STAGING_FLUSH_SIZE = 64  # CPU 暂存路由经验达到该条数时整块搬运至 GPU 常驻回放池，减少 H2D 传输次数。
 
 MASAC_HIDDEN_DIM = 256  # 共享离散 Actor 与集中式全局 Twin Q Critic 的隐藏层维度。
-MASAC_GAMMA = 0.90  # 跨边缘路由决策的未来回报折扣系数（聚焦局部排队视野，抑制 Critic 方差）。
+MASAC_GAMMA = 0.90  # 固定步长折扣系数回退值（仅当 MASAC_DISCOUNT_HORIZON_S 为 None 或 <=0 时启用）。
+MASAC_DISCOUNT_HORIZON_S = 0.5  # 全网合作式 Semi-MDP 连续时间指数折扣常数 tau_gamma（秒）：eff_gamma = exp(-dt / tau_gamma)。
 MASAC_TAU = 0.005  # 目标 Critic 网络软更新比例（Polyak 平均系数）。
 MASAC_ACTOR_LR = 3e-4  # 共享 Actor 网络学习率。
 MASAC_CRITIC_LR = 3e-4  # 集中式双 Q Critic 网络学习率。

@@ -480,9 +480,9 @@ class EdgeLLMEnv(AECEnv):
         hop_agents = self._request_route_agents.pop(req.request_id, [])
         if hop_agents:
             qos_reward = float(self.routing_qos_reward_fn(outcome_event, self.config))
-            for hop_agent in hop_agents:
-                if hop_agent in self.rewards:
-                    self.rewards[hop_agent] += qos_reward
+            terminal_agent = hop_agents[-1]
+            if terminal_agent in self.rewards:
+                self.rewards[terminal_agent] += qos_reward
 
     def pop_outcome_events(self) -> List[Dict[str, Any]]:
         """弹出并返回自上次调用以来产生的所有请求完成终局事件。"""

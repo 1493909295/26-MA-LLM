@@ -156,7 +156,9 @@ class GPUResidentRoutingBuffer:
         self.next_global_state = torch.empty(
             (self.capacity, global_state_dim), dtype=torch.float32, device=device
         )
+        self.next_agent_idx = torch.empty((self.capacity,), dtype=torch.long, device=device)
         self.next_mask = torch.empty((self.capacity, action_dim), dtype=torch.float32, device=device)
+        self.eff_gamma = torch.empty((self.capacity,), dtype=torch.float32, device=device)
         self.done = torch.empty((self.capacity,), dtype=torch.float32, device=device)
 
         self._staging: List[Tuple] = []
@@ -171,7 +173,9 @@ class GPUResidentRoutingBuffer:
         reward: float,
         next_local_obs: np.ndarray,
         next_global_state: np.ndarray,
+        next_agent_idx: int,
         next_mask: np.ndarray,
+        eff_gamma: float,
         done: bool,
     ) -> None:
         self._staging.append(
@@ -184,7 +188,9 @@ class GPUResidentRoutingBuffer:
                 float(reward),
                 next_local_obs,
                 next_global_state,
+                int(next_agent_idx),
                 next_mask,
+                float(eff_gamma),
                 1.0 if done else 0.0,
             )
         )
@@ -208,8 +214,10 @@ class GPUResidentRoutingBuffer:
         rw_t = torch.tensor(cols[5], dtype=torch.float32).to(self.device, non_blocking=nb)
         nlo_t = torch.from_numpy(np.asarray(cols[6], dtype=np.float32)).to(self.device, non_blocking=nb)
         ngs_t = torch.from_numpy(np.asarray(cols[7], dtype=np.float32)).to(self.device, non_blocking=nb)
-        nmk_t = torch.from_numpy(np.asarray(cols[8], dtype=np.float32)).to(self.device, non_blocking=nb)
-        dn_t = torch.tensor(cols[9], dtype=torch.float32).to(self.device, non_blocking=nb)
+        nai_t = torch.tensor(cols[8], dtype=torch.long).to(self.device, non_blocking=nb)
+        nmk_t = torch.from_numpy(np.asarray(cols[9], dtype=np.float32)).to(self.device, non_blocking=nb)
+        eg_t = torch.tensor(cols[10], dtype=torch.float32).to(self.device, non_blocking=nb)
+        dn_t = torch.tensor(cols[11], dtype=torch.float32).to(self.device, non_blocking=nb)
 
         if n >= self.capacity:
             off = n - self.capacity
@@ -221,7 +229,9 @@ class GPUResidentRoutingBuffer:
             self.reward.copy_(rw_t[off:])
             self.next_local_obs.copy_(nlo_t[off:])
             self.next_global_state.copy_(ngs_t[off:])
+            self.next_agent_idx.copy_(nai_t[off:])
             self.next_mask.copy_(nmk_t[off:])
+            self.eff_gamma.copy_(eg_t[off:])
             self.done.copy_(dn_t[off:])
             self.ptr = 0
             self.size = self.capacity
@@ -238,7 +248,9 @@ class GPUResidentRoutingBuffer:
             self.reward[s] = rw_t
             self.next_local_obs[s] = nlo_t
             self.next_global_state[s] = ngs_t
+            self.next_agent_idx[s] = nai_t
             self.next_mask[s] = nmk_t
+            self.eff_gamma[s] = eg_t
             self.done[s] = dn_t
         else:
             first = self.capacity - self.ptr
@@ -252,7 +264,9 @@ class GPUResidentRoutingBuffer:
             self.reward[s1], self.reward[s2] = rw_t[:first], rw_t[first:]
             self.next_local_obs[s1], self.next_local_obs[s2] = nlo_t[:first], nlo_t[first:]
             self.next_global_state[s1], self.next_global_state[s2] = ngs_t[:first], ngs_t[first:]
+            self.next_agent_idx[s1], self.next_agent_idx[s2] = nai_t[:first], nai_t[first:]
             self.next_mask[s1], self.next_mask[s2] = nmk_t[:first], nmk_t[first:]
+            self.eff_gamma[s1], self.eff_gamma[s2] = eg_t[:first], eg_t[first:]
             self.done[s1], self.done[s2] = dn_t[:first], dn_t[first:]
 
         self.ptr = end % self.capacity
@@ -270,7 +284,9 @@ class GPUResidentRoutingBuffer:
             self.reward[idx],
             self.next_local_obs[idx],
             self.next_global_state[idx],
+            self.next_agent_idx[idx],
             self.next_mask[idx],
+            self.eff_gamma[idx],
             self.done[idx],
         )
 
@@ -406,17 +422,20 @@ class MASACAgent:
 
         for _ in range(int(num_updates)):
             self.total_updates += 1
-            lo, gs, a_idx, mask, act, rew, n_lo, n_gs, n_mask, done = buffer.sample(batch_size)
+            lo, gs, a_idx, mask, act, rew, n_lo, n_gs, n_a_idx, n_mask, eff_gamma, done = (
+                buffer.sample(batch_size)
+            )
             agent_oh = self._train_agent_eye[a_idx]
+            next_agent_oh = self._train_agent_eye[n_a_idx]
             alpha = self.log_alpha.exp().detach()
 
-            # 1. 离散 SAC 解析期望 TD 目标与全局 Twin Critic 更新
+            # 1. 全网合作式 Semi-MDP 离散 SAC 解析期望 TD 目标与全局 Twin Critic 更新
             with torch.no_grad():
-                n_probs, n_log_probs = self.actor(n_lo, agent_oh, n_mask)
-                tq1, tq2 = self.target_critic(n_gs, agent_oh)
+                n_probs, n_log_probs = self.actor(n_lo, next_agent_oh, n_mask)
+                tq1, tq2 = self.target_critic(n_gs, next_agent_oh)
                 min_tq = torch.minimum(tq1, tq2)
                 next_v = (n_probs * (min_tq - alpha * n_log_probs)).sum(dim=-1)
-                td_target = rew + self.gamma * (1.0 - done) * next_v
+                td_target = rew + eff_gamma * (1.0 - done) * next_v
 
             with torch.amp.autocast("cuda", enabled=self.use_amp):
                 q1_all, q2_all = self.critic(gs, agent_oh)
