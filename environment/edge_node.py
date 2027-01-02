@@ -1,5 +1,6 @@
 """边缘节点模型（EdgeNode）：管理本节点等待队列、多卡实例推进与 OOM 抢占回收。"""
-from typing import Dict, List, Optional, Tuple
+from collections import deque
+from typing import Deque, Dict, List, Optional, Tuple
 
 from environment.instance import LLMInstance
 from environment.request import Request, RequestQueue
@@ -8,7 +9,13 @@ from environment.request import Request, RequestQueue
 class EdgeNode:
     """边缘节点：包含一个节点级等待队列及多个单卡单实例 LLMInstance。"""
 
-    def __init__(self, node_id: str, arrival_role: str = "medium"):
+    def __init__(
+        self,
+        node_id: str,
+        arrival_role: str = "medium",
+        slo_window_size: int = 20,
+        slo_prior_count: int = 5,
+    ):
         self.node_id: str = str(node_id)
         self.arrival_role: str = str(arrival_role)
 
@@ -19,7 +26,7 @@ class EdgeNode:
         # 节点级等待队列（软违约模式下无硬超时丢弃队列）
         self.waiting_queue = RequestQueue()
 
-        # 节点级运行统计
+        # 节点级运行统计（累计计数用于回合诊断，滑动窗口用于平稳 RL 观测）
         self.completed_count: int = 0
         self.slo_met_count: int = 0
         self.ttft_slo_met_count: int = 0
@@ -27,6 +34,20 @@ class EdgeNode:
         self.preemption_count: int = 0
         self.admission_fail_count: int = 0
         self.max_waiting_queue_length: int = 0
+
+        self.slo_window_size: int = max(int(slo_window_size), 1)
+        self.slo_prior_count: int = max(int(slo_prior_count), 0)
+        self._recent_slo_outcomes: Deque[int] = deque(maxlen=self.slo_window_size)
+        self._recent_ttft_outcomes: Deque[int] = deque(maxlen=self.slo_window_size)
+        self._recent_tpot_outcomes: Deque[int] = deque(maxlen=self.slo_window_size)
+
+    def configure_slo_window(self, window_size: int = 20, prior_count: int = 5) -> None:
+        """动态更新近期 SLO 滑动窗口大小与冷启动平滑伪样本数（兼容历史快照加载）。"""
+        self.slo_window_size = max(int(window_size), 1)
+        self.slo_prior_count = max(int(prior_count), 0)
+        self._recent_slo_outcomes = deque(self._recent_slo_outcomes, maxlen=self.slo_window_size)
+        self._recent_ttft_outcomes = deque(self._recent_ttft_outcomes, maxlen=self.slo_window_size)
+        self._recent_tpot_outcomes = deque(self._recent_tpot_outcomes, maxlen=self.slo_window_size)
 
     def reset(self) -> None:
         """重置等待队列、所有下属实例及节点统计指标。"""
@@ -38,6 +59,9 @@ class EdgeNode:
         self.preemption_count = 0
         self.admission_fail_count = 0
         self.max_waiting_queue_length = 0
+        self._recent_slo_outcomes.clear()
+        self._recent_ttft_outcomes.clear()
+        self._recent_tpot_outcomes.clear()
         for inst in self.instance_list:
             inst.reset()
 
@@ -57,15 +81,18 @@ class EdgeNode:
 
     # ------------------------ 实例推进、抢占回收与队列管理 ------------------------
     def record_completed_requests(self, completed_reqs: List[Request]) -> None:
-        """汇总已完成请求的综合 SLO 与 TTFT / TPOT 分项达标统计。"""
+        """汇总已完成请求的综合 SLO 与 TTFT / TPOT 分项达标统计（同步维护近期滑动窗口）。"""
         for req in completed_reqs:
             self.completed_count += 1
-            if req.is_ttft_slo_met():
-                self.ttft_slo_met_count += 1
-            if req.is_tpot_slo_met():
-                self.tpot_slo_met_count += 1
-            if req.is_slo_met():
-                self.slo_met_count += 1
+            ttft_ok = 1 if req.is_ttft_slo_met() else 0
+            tpot_ok = 1 if req.is_tpot_slo_met() else 0
+            slo_ok = 1 if req.is_slo_met() else 0
+            self.ttft_slo_met_count += ttft_ok
+            self.tpot_slo_met_count += tpot_ok
+            self.slo_met_count += slo_ok
+            self._recent_ttft_outcomes.append(ttft_ok)
+            self._recent_tpot_outcomes.append(tpot_ok)
+            self._recent_slo_outcomes.append(slo_ok)
 
     def requeue_preempted_requests(
         self, preempted_reqs: List[Request], current_time: float
@@ -135,13 +162,45 @@ class EdgeNode:
         slot_load = min(max(used_slots / float(total_slots), 0.0), 1.0) if total_slots > 0 else 0.0
         return kv_load, slot_load
 
+    def _compute_recent_rate(self, outcomes: Deque[int]) -> float:
+        """
+        基于近期滑动窗口与冷启动退火先验计算平稳达标率：
+        - 窗口为空时返回乐观初值 1.0；
+        - 样本数 n < m 时以 (m - n) 个先验 1.0 平滑，防止回合初单样本 1.0->0.0 悬崖跳变；
+        - 样本数 n >= m 后退化为无偏的近期滑动窗口均值，突发拥塞下可灵敏响应至 0.0。
+        """
+        n = len(outcomes)
+        if n == 0:
+            return 1.0
+        m = min(self.slo_prior_count, self.slo_window_size)
+        if n < m:
+            return float(sum(outcomes) + (m - n)) / float(m)
+        return float(sum(outcomes)) / float(n)
+
     def get_node_state(self) -> Dict[str, float]:
-        """汇总节点级观测特征字典（仅包含真实系统可采集指标）。"""
+        """汇总节点级观测特征字典（仅包含可观测与预测特征，严格零真值泄露）。"""
         kv_load, slot_load = self.calculate_node_loads()
-        total_running = sum(len(inst.running_queue) for inst in self.instance_list)
-        total_prefill = sum(
-            1 for inst in self.instance_list for r in inst.running_queue if not r.is_prefill_done()
-        )
+
+        waiting_pred_output_mean = 0.0
+        waiting_pred_output_q90 = 0.0
+        for r in self.waiting_queue:
+            waiting_pred_output_mean += float(r.get_remaining_pred_mean())
+            waiting_pred_output_q90 += float(r.get_remaining_pred_quantile("q90"))
+
+        total_running = 0
+        total_prefill = 0
+        running_rem_prefill_tokens = 0.0
+        running_pred_output_mean = 0.0
+        running_pred_output_q90 = 0.0
+        for inst in self.instance_list:
+            for r in inst.running_queue:
+                total_running += 1
+                if not r.is_prefill_done():
+                    total_prefill += 1
+                running_rem_prefill_tokens += float(r.remaining_prefill_tokens())
+                running_pred_output_mean += float(r.get_remaining_pred_mean())
+                running_pred_output_q90 += float(r.get_remaining_pred_quantile("q90"))
+
         total_decode = total_running - total_prefill
         completed_f = float(self.completed_count)
         return {
@@ -149,15 +208,19 @@ class EdgeNode:
             "slot_load": slot_load,
             "waiting_len": float(len(self.waiting_queue)),
             "waiting_input_tokens": float(self.waiting_queue.get_total_input_tokens()),
+            "waiting_pred_output_mean": waiting_pred_output_mean,
+            "waiting_pred_output_q90": waiting_pred_output_q90,
             "running_len": float(total_running),
             "prefill_len": float(total_prefill),
             "decode_len": float(total_decode),
-            "slo_rate": (self.slo_met_count / completed_f if self.completed_count > 0 else 1.0),
-            "ttft_slo_rate": (
-                self.ttft_slo_met_count / completed_f if self.completed_count > 0 else 1.0
-            ),
-            "tpot_slo_rate": (
-                self.tpot_slo_met_count / completed_f if self.completed_count > 0 else 1.0
+            "running_rem_prefill_tokens": running_rem_prefill_tokens,
+            "running_pred_output_mean": running_pred_output_mean,
+            "running_pred_output_q90": running_pred_output_q90,
+            "slo_rate": self._compute_recent_rate(self._recent_slo_outcomes),
+            "ttft_slo_rate": self._compute_recent_rate(self._recent_ttft_outcomes),
+            "tpot_slo_rate": self._compute_recent_rate(self._recent_tpot_outcomes),
+            "cumulative_slo_rate": (
+                self.slo_met_count / completed_f if self.completed_count > 0 else 1.0
             ),
             "preemption_count": float(self.preemption_count),
         }

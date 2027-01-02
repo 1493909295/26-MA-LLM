@@ -112,7 +112,7 @@ class EdgeLLMEnv(AECEnv):
     }
 
     REQ_FEAT_DIM = 8
-    NODE_FEAT_DIM = 8
+    NODE_FEAT_DIM = 13
     INST_FEAT_DIM = 7
     TRANSIT_FEAT_DIM = 4
     TIME_EPS = 1e-9
@@ -209,7 +209,7 @@ class EdgeLLMEnv(AECEnv):
             agent: spaces.Discrete(self.action_dim) for agent in self.possible_agents
         }
 
-        # 观测维度：当前请求特征(8) + 本节点特征(8) + 本节点各实例特征(K*7) + 到全部节点链路时延(N)
+        # 观测维度：当前请求特征(8) + 本节点特征(13) + 本节点各实例特征(K*7) + 到全部节点链路时延(N)
         self.topology_feat_dim: int = (self.num_edge_nodes * (self.num_edge_nodes - 1)) // 2
         self.local_obs_dim: int = (
             self.REQ_FEAT_DIM
@@ -217,7 +217,7 @@ class EdgeLLMEnv(AECEnv):
             + self.max_inst_per_node * self.INST_FEAT_DIM
             + self.num_edge_nodes
         )
-        # 全局状态维度：当前请求(8) + 各节点状态(N*8) + 各实例状态(N*K*7) + 各节点在途请求(N*4) + 全网无向拓扑时延上三角(N*(N-1)/2)
+        # 全局状态维度：当前请求(8) + 各节点状态(N*13) + 各实例状态(N*K*7) + 各节点在途请求(N*4) + 全网无向拓扑时延上三角(N*(N-1)/2)
         self.global_state_dim: int = (
             self.REQ_FEAT_DIM
             + self.num_edge_nodes * self.NODE_FEAT_DIM
@@ -784,12 +784,15 @@ class EdgeLLMEnv(AECEnv):
             episode_seed = int(self.seed_value)
         self.rng = np.random.default_rng(episode_seed)
 
-        # 深拷贝干净物理节点与拓扑图，并同步当前 config 的动态 KV 准入与水位线策略
+        # 深拷贝干净物理节点与拓扑图，并同步当前 config 的动态 KV 准入、水位线与节点 SLO 滑动窗口策略
         self.nodes = copy.deepcopy(self.base_nodes)
         kv_q = getattr(self.config, "KV_ADMISSION_QUANTILE", "none")
         kv_ratio = getattr(self.config, "KV_OVERCOMMIT_RATIO", 1.0)
         kv_wm = getattr(self.config, "KV_ADMISSION_WATERMARK", 0.05)
+        slo_win = int(getattr(self.config, "NODE_SLO_WINDOW_SIZE", 20))
+        slo_prior = int(getattr(self.config, "NODE_SLO_PRIOR_COUNT", 5))
         for node in self.nodes:
+            node.configure_slo_window(window_size=slo_win, prior_count=slo_prior)
             node.reset()
             for inst in node.instance_list:
                 inst.configure_kv_policy(
@@ -1020,19 +1023,31 @@ class EdgeLLMEnv(AECEnv):
         )
 
     def _encode_node_features(self, node: EdgeNode) -> np.ndarray:
+        """
+        13 维节点级观测特征（严格零真值泄露，且 slo_rate 为近期滑动窗口平稳值）：
+        [kv_load, slot_load, waiting_len, waiting_input_tokens, running_len, prefill_len, decode_len,
+         recent_slo_rate, waiting_pred_out_mean, waiting_pred_out_q90,
+         running_rem_prefill_tokens, running_pred_out_mean, running_pred_out_q90]
+        """
         st = node.get_node_state()
         q_scale = float(self.config.QUEUE_LENGTH_SCALE)
         tok_scale = float(self.config.TOKEN_LENGTH_SCALE)
+        tok_q_scale = tok_scale * q_scale
         return np.array(
             [
                 st["kv_load"],
                 st["slot_load"],
                 st["waiting_len"] / q_scale,
-                st["waiting_input_tokens"] / (tok_scale * q_scale),
+                st["waiting_input_tokens"] / tok_q_scale,
                 st["running_len"] / q_scale,
                 st["prefill_len"] / q_scale,
                 st["decode_len"] / q_scale,
                 st["slo_rate"],
+                st["waiting_pred_output_mean"] / tok_q_scale,
+                st["waiting_pred_output_q90"] / tok_q_scale,
+                st["running_rem_prefill_tokens"] / tok_q_scale,
+                st["running_pred_output_mean"] / tok_q_scale,
+                st["running_pred_output_q90"] / tok_q_scale,
             ],
             dtype=np.float32,
         )
