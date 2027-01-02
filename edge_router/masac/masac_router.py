@@ -174,6 +174,8 @@ class MASACRouter:
         config=None,
         device: Optional[torch.device] = None,
         training: bool = True,
+        deterministic: Optional[bool] = None,
+        eval_temperature: Optional[float] = None,
         seed: Optional[int] = None,
     ):
         self.config = conf if config is None else config
@@ -181,6 +183,16 @@ class MASACRouter:
             resolve_device(getattr(self.config, "MASAC_DEVICE", "auto")) if device is None else device
         )
         self.training = bool(training)
+        self.deterministic: bool = (
+            bool(getattr(self.config, "MASAC_EVAL_DETERMINISTIC", False))
+            if deterministic is None
+            else bool(deterministic)
+        )
+        self.eval_temperature: float = (
+            float(getattr(self.config, "MASAC_EVAL_TEMPERATURE", 1.0))
+            if eval_temperature is None
+            else float(eval_temperature)
+        )
         self.rng = np.random.default_rng(self.config.SEED if seed is None else seed)
 
         self.agent = MASACAgent(
@@ -207,17 +219,35 @@ class MASACRouter:
     def set_train_mode(self, training: bool) -> None:
         self.training = bool(training)
 
+    def set_eval_mode(
+        self,
+        deterministic: Optional[bool] = None,
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> None:
+        """切换为冻结评估模式（与是否使用 argmax 解绑），并可重置采样随机种子以保证评估复现。"""
+        self.training = False
+        if deterministic is not None:
+            self.deterministic = bool(deterministic)
+        if temperature is not None:
+            self.eval_temperature = float(temperature)
+        if seed is not None:
+            self.rng = np.random.default_rng(int(seed))
+
     def select_action(self, env, agent_id: str, obs_dict: Dict[str, np.ndarray]) -> int:
         """兼容 env.run_episode(router_policy=...) 的单步路由决策入口。"""
         agent_idx = env.agent_name_mapping[agent_id]
         random_explore = self.training and (
             self.total_decision_steps < int(self.config.MASAC_WARMUP_STEPS)
         )
+        use_deterministic = False if self.training else self.deterministic
+        temperature = 1.0 if self.training else self.eval_temperature
         return self.agent.select_action(
             agent_idx=agent_idx,
             local_obs=obs_dict["observation"],
             action_mask=obs_dict["action_mask"],
-            deterministic=not self.training,
+            deterministic=use_deterministic,
+            temperature=temperature,
             random_explore=random_explore,
             rng=self.rng,
         )
@@ -317,13 +347,19 @@ class MASACRouter:
         env,
         config=None,
         device: Optional[torch.device] = None,
-        deterministic: bool = True,
+        deterministic: Optional[bool] = None,
+        eval_temperature: Optional[float] = None,
+        seed: Optional[int] = None,
     ) -> "MASACRouter":
+        """加载已训练权重进入冻结评估/部署模式（training 恒为 False，与随机/确定性采样独立控制）。"""
         router = cls(
             env=env,
             config=config,
             device=device,
-            training=not deterministic,
+            training=False,
+            deterministic=deterministic,
+            eval_temperature=eval_temperature,
+            seed=seed,
         )
         router.agent.load(checkpoint_path, load_optimizer=False)
         return router

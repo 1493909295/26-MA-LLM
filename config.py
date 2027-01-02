@@ -134,6 +134,7 @@ TOKEN_LENGTH_SCALE = 4096.0  # 观测特征中请求输入/输出 token 长度�
 TIME_HORIZON_SCALE_S = 60.0  # 观测特征中剩余时限与时延的归一化时间尺度（秒）。
 NODE_SLO_WINDOW_SIZE = 20  # 节点观测中近期 SLO 达标率的滑动窗口大小（最近 W 条已完成请求）。
 NODE_SLO_PRIOR_COUNT = 5  # 节点 SLO 滑动窗口冷启动平滑伪样本数 m（样本数 < m 时以乐观先验补足，满 m 条后无偏）。
+LOCAL_OUTBOUND_DECAY_TAU_S = 3.0  # 局部观测中本节点自身历史外发记录的连续时间指数衰减常数（秒，<=0 关闭）。
 INSTANCE_ADMISSION_FAIL_REWARD = -1.0  # 阶段三所选实例与算力策略校验失败时的即时惩罚奖励。
 ENABLE_DISPATCH_FALLBACK = True  # 主实例选择器校验失败后，是否在同一派发轮次内顺延探测本节点其余空闲/可容纳实例。
 ENABLE_EMPTY_NODE_GUARD = True  # 全节点所有实例均空载但等待队列非空时，是否强制兜底派发首条物理可容纳请求防永久停滞。
@@ -220,6 +221,8 @@ MASAC_EPISODE_END_UPDATES = 16  # 每回合结束时额外执行的集中 GPU �
 MASAC_LOG_INTERVAL = 1  # 每隔多少回合在终端打印一次训练进度摘要。
 MASAC_CHECKPOINT_INTERVAL = 200  # 每隔多少回合保存一次周期检查点模型。
 MASAC_EVAL_EPISODES = 5  # 训练结束后冻结权重评估与基线对比的测试回合数。
+MASAC_EVAL_DETERMINISTIC = False  # 冻结评估时是否使用确定性 argmax；False 表示按混合策略 pi(a|o) 可复现随机分流（推荐，避免 POMDP 单节点踩踏）。
+MASAC_EVAL_TEMPERATURE = 1.0  # 冻结随机评估时的 softmax 温度系数（1.0 为与训练一致的原分布，<1.0 适度锐化）。
 
 MASAC_COMPLETION_REWARD = 0.5  # 请求最终成功完成时回填给路由决策链的基础正奖励（零中心化防 Q 值虚高）。
 MASAC_LATENCY_COST_WEIGHT = 0.5  # 请求端到端完成时长相对等效 SLO 预算比值的惩罚权重。

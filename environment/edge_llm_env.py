@@ -3,6 +3,7 @@ from collections import deque
 import copy
 import functools
 import heapq
+import math
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple, Union
 
 from gymnasium import spaces
@@ -116,6 +117,7 @@ class EdgeLLMEnv(AECEnv):
     NODE_FEAT_DIM = 13
     INST_FEAT_DIM = 7
     TRANSIT_FEAT_DIM = 4
+    OUTBOUND_FEAT_DIM = 3
     TIME_EPS = 1e-9
     DEFAULT_MAX_RECENT_FEEDBACKS = 256
     DEFAULT_MAX_PENDING_OUTCOMES = 4096
@@ -212,13 +214,14 @@ class EdgeLLMEnv(AECEnv):
             agent: spaces.Discrete(self.action_dim) for agent in self.possible_agents
         }
 
-        # 观测维度：当前请求特征(8) + 本节点特征(13) + 本节点各实例特征(K*7) + 到全部节点链路时延(N)
+        # 观测维度：当前请求(8) + 本节点状态(13) + 本节点各实例(K*7) + 链路时延(N) + 本节点自身历史外发(N*3)
         self.topology_feat_dim: int = (self.num_edge_nodes * (self.num_edge_nodes - 1)) // 2
         self.local_obs_dim: int = (
             self.REQ_FEAT_DIM
             + self.NODE_FEAT_DIM
             + self.max_inst_per_node * self.INST_FEAT_DIM
             + self.num_edge_nodes
+            + self.num_edge_nodes * self.OUTBOUND_FEAT_DIM
         )
         # 全局状态维度：当前请求(8) + 各节点状态(N*13) + 各实例状态(N*K*7) + 各节点在途请求(N*4) + 全网无向拓扑时延上三角(N*(N-1)/2)
         self.global_state_dim: int = (
@@ -283,6 +286,21 @@ class EdgeLLMEnv(AECEnv):
         self._in_transit_by_dst: Dict[str, Dict[str, Tuple[Request, float]]] = {
             nid: {} for nid in self.edge_node_ids
         }
+        self.local_outbound_decay_tau_s: float = float(
+            getattr(self.config, "LOCAL_OUTBOUND_DECAY_TAU_S", 3.0)
+        )
+        self._local_outbound_count: np.ndarray = np.zeros(
+            (self.num_edge_nodes, self.num_edge_nodes), dtype=np.float64
+        )
+        self._local_outbound_input: np.ndarray = np.zeros(
+            (self.num_edge_nodes, self.num_edge_nodes), dtype=np.float64
+        )
+        self._local_outbound_pred_out: np.ndarray = np.zeros(
+            (self.num_edge_nodes, self.num_edge_nodes), dtype=np.float64
+        )
+        self._local_outbound_last_t: np.ndarray = np.zeros(
+            (self.num_edge_nodes,), dtype=np.float64
+        )
         self.max_recent_feedbacks: int = max(
             int(getattr(self.config, "MAX_RECENT_FEEDBACKS", self.DEFAULT_MAX_RECENT_FEEDBACKS)),
             0,
@@ -880,6 +898,13 @@ class EdgeLLMEnv(AECEnv):
         }
         self._request_route_agents = {}
         self._in_transit_by_dst = {nid: {} for nid in self.edge_node_ids}
+        self.local_outbound_decay_tau_s = float(
+            getattr(self.config, "LOCAL_OUTBOUND_DECAY_TAU_S", 3.0)
+        )
+        self._local_outbound_count.fill(0.0)
+        self._local_outbound_input.fill(0.0)
+        self._local_outbound_pred_out.fill(0.0)
+        self._local_outbound_last_t.fill(0.0)
 
         self.agents = self.possible_agents[:]
         self.rewards = {a: 0.0 for a in self.agents}
@@ -1047,6 +1072,7 @@ class EdgeLLMEnv(AECEnv):
                 config=self.config,
             )
             self.rewards[agent] -= hop_cost
+            self._record_local_outbound(agent, target_node_id, req, self.current_time)
             arrival_time = self.current_time + latency_s
             self._in_transit_by_dst[target_node_id][req.request_id] = (req, arrival_time)
             self._push_event(
@@ -1204,8 +1230,52 @@ class EdgeLLMEnv(AECEnv):
         ]
         return np.array(vals, dtype=np.float32)
 
+    def _record_local_outbound(
+        self, src_node_id: str, dst_node_id: str, req: Request, now: float
+    ) -> None:
+        """
+        记录源节点自身发起的一次跨节点转发（纯本地历史记忆，严格零节点间通信、零真值泄露）：
+        先按连续时间指数衰减 exp(-dt / tau) 更新源节点自身整行账本，再累加本次外发工作量。
+        """
+        if src_node_id == dst_node_id or self.local_outbound_decay_tau_s <= 0.0:
+            return
+        src_idx = self.agent_name_mapping[src_node_id]
+        dst_idx = self.agent_name_mapping[dst_node_id]
+        now_f = float(now)
+        dt = max(now_f - float(self._local_outbound_last_t[src_idx]), 0.0)
+        if dt > 0.0:
+            factor = math.exp(-dt / self.local_outbound_decay_tau_s)
+            self._local_outbound_count[src_idx] *= factor
+            self._local_outbound_input[src_idx] *= factor
+            self._local_outbound_pred_out[src_idx] *= factor
+        self._local_outbound_last_t[src_idx] = now_f
+        self._local_outbound_count[src_idx, dst_idx] += 1.0
+        self._local_outbound_input[src_idx, dst_idx] += float(req.input_length)
+        self._local_outbound_pred_out[src_idx, dst_idx] += float(req.get_remaining_pred_mean())
+
+    def _encode_local_outbound_features(self, agent: str) -> np.ndarray:
+        """
+        纯只读编码本节点对各目标节点的近期外发记录（N * 3 维，无副作用、零通信、零真值泄露）：
+        每个目标节点 3 维：[decayed_count_norm, decayed_input_tokens_norm, decayed_pred_out_norm]。
+        """
+        if self.local_outbound_decay_tau_s <= 0.0:
+            return np.zeros(self.num_edge_nodes * self.OUTBOUND_FEAT_DIM, dtype=np.float32)
+
+        src_idx = self.agent_name_mapping[agent]
+        dt = max(float(self.current_time) - float(self._local_outbound_last_t[src_idx]), 0.0)
+        factor = math.exp(-dt / self.local_outbound_decay_tau_s) if dt > 0.0 else 1.0
+
+        q_scale = float(self.config.QUEUE_LENGTH_SCALE)
+        tok_q_scale = float(self.config.TOKEN_LENGTH_SCALE) * q_scale
+
+        feats = np.empty((self.num_edge_nodes, self.OUTBOUND_FEAT_DIM), dtype=np.float32)
+        feats[:, 0] = (self._local_outbound_count[src_idx] * factor) / q_scale
+        feats[:, 1] = (self._local_outbound_input[src_idx] * factor) / tok_q_scale
+        feats[:, 2] = (self._local_outbound_pred_out[src_idx] * factor) / tok_q_scale
+        return feats.reshape(-1)
+
     def observe(self, agent: str) -> Dict[str, np.ndarray]:
-        """返回指定边缘节点的局部观测向量与合法动作掩码。"""
+        """返回指定边缘节点的局部观测向量与合法动作掩码（含纯本地外发记忆，仍严格零节点间通信）。"""
         node = self.node_map[agent]
         req = self.current_request if agent == self.agent_selection else None
         lat_scale = max(self.max_edge_latency_s, 1e-6)
@@ -1220,6 +1290,7 @@ class EdgeLLMEnv(AECEnv):
                 self._encode_node_features(node),
                 self._encode_node_instances_features(node),
                 link_latencies,
+                self._encode_local_outbound_features(agent),
             ]
         ).astype(np.float32)
         return {

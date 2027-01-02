@@ -220,6 +220,9 @@ def train_masac(
         "episodes": cfg.MASAC_EPISODES,
         "batch_size": cfg.MASAC_BATCH_SIZE,
         "hidden_dim": cfg.MASAC_HIDDEN_DIM,
+        "eval_deterministic": bool(getattr(cfg, "MASAC_EVAL_DETERMINISTIC", False)),
+        "eval_temperature": float(getattr(cfg, "MASAC_EVAL_TEMPERATURE", 1.0)),
+        "local_outbound_decay_tau_s": float(getattr(cfg, "LOCAL_OUTBOUND_DECAY_TAU_S", 3.0)),
         "seed": cfg.SEED,
     }
     (run_dir / "config_snapshot.json").write_text(
@@ -343,12 +346,42 @@ def train_masac(
     # 3. 同物理环境、同底层调度器、同测试种子对比评估
     eval_seed = int(cfg.SEED) + 20000
     eval_eps = int(cfg.MASAC_EVAL_EPISODES)
+    eval_det = bool(getattr(cfg, "MASAC_EVAL_DETERMINISTIC", False))
+    eval_temp = float(getattr(cfg, "MASAC_EVAL_TEMPERATURE", 1.0))
+
     eval_router = MASACRouter.from_checkpoint(
-        str(best_ckpt_path), env=env, config=cfg, device=device, deterministic=True
+        str(best_ckpt_path),
+        env=env,
+        config=cfg,
+        device=device,
+        deterministic=eval_det,
+        eval_temperature=eval_temp,
+        seed=eval_seed,
     )
     masac_eval = evaluate_router_policy(
         env, eval_episodes=eval_eps, seed_base=eval_seed, router_policy=eval_router.select_action
     )
+
+    # 诊断对照：与主评估互补的确定性 argmax 评估（量化展示 POMDP 下随机混合分流的必要性）
+    argmax_router = MASACRouter.from_checkpoint(
+        str(best_ckpt_path),
+        env=env,
+        config=cfg,
+        device=device,
+        deterministic=True,
+        seed=eval_seed,
+    )
+    masac_argmax_eval = (
+        masac_eval
+        if eval_det
+        else evaluate_router_policy(
+            env,
+            eval_episodes=eval_eps,
+            seed_base=eval_seed,
+            router_policy=argmax_router.select_action,
+        )
+    )
+
     local_eval = evaluate_router_policy(
         env, eval_episodes=eval_eps, seed_base=eval_seed, router_policy=None
     )
@@ -366,9 +399,12 @@ def train_masac(
     eval_summary = {
         "eval_episodes": eval_eps,
         "eval_seed_base": eval_seed,
+        "eval_deterministic": eval_det,
+        "eval_temperature": eval_temp,
         "node_scheduler": node_sched_desc,
         "checkpoint": str(best_ckpt_path),
         "masac": masac_eval,
+        "masac_argmax": masac_argmax_eval,
         "local_only": local_eval,
         "random_routing": random_eval,
     }
@@ -376,14 +412,20 @@ def train_masac(
         json.dumps(eval_summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
+    primary_label = "MASAC (argmax) " if eval_det else "MASAC (随机分流)"
     print("\n" + "=" * 88)
     print(f"  训练完成！冻结评估对比 ({eval_eps} 回合，同种子同环境，底层: {node_sched_desc})")
     print("-" * 88)
-    for label, res in (
-        ("MASAC (best)   ", masac_eval),
-        ("全留本地 (基线) ", local_eval),
-        ("随机路由 (基线) ", random_eval),
-    ):
+    eval_rows = [(primary_label, masac_eval)]
+    if not eval_det:
+        eval_rows.append(("MASAC (argmax) ", masac_argmax_eval))
+    eval_rows.extend(
+        [
+            ("全留本地 (基线) ", local_eval),
+            ("随机路由 (基线) ", random_eval),
+        ]
+    )
+    for label, res in eval_rows:
         print(
             f"  {label}: SLO={res['slo_satisfaction_rate'] * 100:5.1f}% "
             f"(TTFT={res['ttft_slo_rate'] * 100:4.1f}% TPOT={res['tpot_slo_rate'] * 100:4.1f}%) | "
@@ -391,7 +433,7 @@ def train_masac(
             f"均TPOT={res['avg_tpot_s'] * 1000:4.1f}ms | 均抢占={res['avg_preemptions']:.1f} | "
             f"均跳={res['avg_routing_hops']:.2f}"
         )
-    print("\n  [MASAC 平均路由决策矩阵（行=源节点，列=目标节点）]")
+    print(f"\n  [{primary_label.strip()} 平均路由决策矩阵（行=源节点，列=目标节点）]")
     _print_routing_matrix(masac_eval["avg_routing_matrix"], env.edge_node_ids)
     print(f"\n  模型与日志已保存: {run_dir}")
     print("=" * 88)

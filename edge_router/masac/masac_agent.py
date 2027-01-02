@@ -15,7 +15,8 @@ from node_scheduler.sac.sac_agent import resolve_device
 class SharedDiscreteActor(nn.Module):
     """
     参数共享离散策略网络（分散执行）：
-    仅接收本节点局部观测 o_i 与节点身份 one-hot e_i，不含任何其他节点负载或通信信息。
+    仅接收本节点局部观测 o_i（含本节点状态、链路时延与本节点自身历史外发记录）与节点身份 one-hot e_i，
+    不含任何其他节点队列负载或节点间通信信息。
     """
 
     def __init__(
@@ -60,10 +61,27 @@ class SharedDiscreteActor(nn.Module):
         agent_onehot: torch.Tensor,
         action_mask: torch.Tensor,
         deterministic: bool = False,
+        temperature: float = 1.0,
+        rng: Optional[np.random.Generator] = None,
     ) -> int:
-        probs, _ = self.forward(local_obs, agent_onehot, action_mask)
+        x = torch.cat([local_obs, agent_onehot], dim=-1)
+        raw_logits = self.net(x)
+        valid = action_mask > 0.5
         if deterministic:
-            return int(torch.argmax(probs[0]).item())
+            masked_logits = raw_logits.masked_fill(~valid, -1e9)
+            return int(torch.argmax(masked_logits[0]).item())
+
+        temp = max(float(temperature), 1e-4)
+        scaled_logits = (raw_logits / temp).masked_fill(~valid, -1e9)
+        probs = F.softmax(scaled_logits, dim=-1) * valid.float()
+        probs = probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+        if rng is not None:
+            p = probs[0].detach().cpu().numpy().astype(np.float64)
+            p_sum = float(p.sum())
+            if p_sum > 0.0 and np.isfinite(p_sum):
+                p = p / p_sum
+                return int(rng.choice(len(p), p=p))
         return int(torch.multinomial(probs[0], num_samples=1).item())
 
 
@@ -347,10 +365,11 @@ class MASACAgent:
         local_obs: np.ndarray,
         action_mask: np.ndarray,
         deterministic: bool = False,
+        temperature: float = 1.0,
         random_explore: bool = False,
         rng: Optional[np.random.Generator] = None,
     ) -> int:
-        """分散执行：仅使用本节点局部观测与动作掩码采样目标边缘节点。"""
+        """分散执行：仅使用本节点局部观测与动作掩码采样目标边缘节点（支持可复现随机分流与温度缩放）。"""
         if random_explore:
             valid = np.flatnonzero(action_mask > 0.5)
             gen = np.random.default_rng() if rng is None else rng
@@ -360,7 +379,14 @@ class MASACAgent:
         obs_t = torch.from_numpy(np.asarray(local_obs, dtype=np.float32)).unsqueeze(0).to(infer_dev)
         mask_t = torch.from_numpy(np.asarray(action_mask, dtype=np.float32)).unsqueeze(0).to(infer_dev)
         onehot_t = self._infer_agent_eye[int(agent_idx)].unsqueeze(0)
-        return self.inference_actor.sample_single(obs_t, onehot_t, mask_t, deterministic=deterministic)
+        return self.inference_actor.sample_single(
+            obs_t,
+            onehot_t,
+            mask_t,
+            deterministic=deterministic,
+            temperature=temperature,
+            rng=rng,
+        )
 
     def update_many(
         self, buffer: GPUResidentRoutingBuffer, batch_size: int, num_updates: int
